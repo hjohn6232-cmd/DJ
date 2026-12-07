@@ -84,3 +84,12 @@ Known limits / next up:
 - Audio currently uses WASAPI **shared** mode through cpal (≈10 ms buffer plus Windows mixer latency). An exclusive-mode backend for lower latency is planned for Phase 2, alongside the FLX2.
 - No library browser yet (load via LOAD button / drag-and-drop) → Phase 2
 - Hot cues, loops, key-lock → Phase 2
+
+### 2026-12-07: Phase 1, second round (tracklists, hot cues, presets, settings)
+Done:
+- Window: frameless and sized to the monitor's work area (taskbar stays visible), custom minimize / close (asks first if a deck is playing)
+- Tracklists: "All tracks" plus your own lists (create, rename, duplicate, delete), add files or whole folders, drag-and-drop from Explorer, search, sort, drag to reorder or onto a deck / another list, A/B load buttons per row, double-click loads to a free deck, background BPM analysis
+- Hot cues: 8 per deck (click to set/jump, right-click to clear, F1–F8), shown on waveform and overview; the cue point and hot cues are **saved per track** and restored on load
+- Soundboard presets: select / new / save as / rename / delete; pad edits save into the current preset
+- Settings dialog (Audio, Decks, Mixer, Display): output device, headphone routing, default pitch range, nudge amount, hot cue auto-play, load protection, time display, scratch sensitivity, vinyl start / brake time, crossfader curve, EQ kill, UI size, tabs vs side-by-side bottom panel, panel and waveform height, waveform zoom, beat grid, key hints, deck colours
+- Data lives in `%APPDATA%\com.opendeck.app\` as JSON (settings, library, soundboard)

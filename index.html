@@ -11,9 +11,13 @@
     <header class="topbar">
       <div class="brand">Open<span>Deck</span></div>
       <div class="status" id="audio-status">Starting audio…</div>
-      <div class="master-meter"><div class="meter h" id="vu-ml"></div><div class="meter h" id="vu-mr"></div></div>
+      <div class="master-meter" title="Master level"><div class="meter h" id="vu-ml"></div><div class="meter h" id="vu-mr"></div></div>
       <button class="ghost" id="btn-help" title="Keyboard shortcuts">?</button>
-      <button class="ghost" id="btn-settings" title="Audio settings">⚙</button>
+      <button class="ghost" id="btn-settings" title="Settings">⚙ Settings</button>
+      <div class="winbtns">
+        <button class="win" id="win-min" title="Minimize">&#xE921;</button>
+        <button class="win close" id="win-close" title="Close">&#xE8BB;</button>
+      </div>
     </header>
 
     <section class="waves">
@@ -28,30 +32,33 @@
       <section class="deck" id="deck-1" data-deck="1"></section>
     </main>
 
-    <section class="soundboard">
-      <div class="sb-head">
-        <span>Soundboard</span>
-        <small>Click or press <kbd>1</kbd>–<kbd>8</kbd>, <kbd>Shift</kbd>+<kbd>1</kbd>–<kbd>8</kbd> · right-click a pad to load or change it</small>
-        <div class="knob-slot" id="sb-vol"></div>
-        <button class="ghost small" id="sb-stop">Stop all</button>
+    <section class="bottom" id="bottom">
+      <nav class="tabs" id="bottom-tabs">
+        <button data-tab="library" class="on">Tracklists</button>
+        <button data-tab="soundboard">Soundboard</button>
+      </nav>
+      <div class="panel library" id="library"></div>
+      <div class="panel soundboard" id="soundboard">
+        <div class="sb-head">
+          <span class="sb-title">Soundboard</span>
+          <select id="sb-preset" title="Soundboard preset"></select>
+          <button class="small ghost" id="sb-save" title="Rename the selected preset">Rename</button>
+          <button class="small ghost" id="sb-saveas" title="Copy these pads into a new preset">Save as…</button>
+          <button class="small ghost" id="sb-delete" title="Delete the selected preset">Delete</button>
+          <small class="sb-hint">Click or press <kbd>1</kbd>–<kbd>8</kbd>, <kbd>Shift</kbd>+<kbd>1</kbd>–<kbd>8</kbd> · right-click a pad to set it up</small>
+          <div class="knob-slot" id="sb-vol"></div>
+          <button class="small ghost" id="sb-stop">Stop all</button>
+        </div>
+        <div class="pads" id="pads"></div>
       </div>
-      <div class="pads" id="pads"></div>
     </section>
 
     <dialog id="settings">
-      <form method="dialog">
-        <h2>Audio</h2>
-        <label>Output device <select id="set-device"></select></label>
-        <label>Headphones (cue)
-          <select id="set-routing">
-            <option value="outputs34">Outputs 3/4 (DJ controller, e.g. DDJ-FLX2)</option>
-            <option value="split">Split: master left / cue right</option>
-            <option value="off">Off</option>
-          </select>
-        </label>
-        <p class="hint" id="set-info"></p>
-        <menu><button value="cancel" class="ghost">Close</button><button id="set-apply" value="apply">Apply</button></menu>
-      </form>
+      <div class="set-wrap">
+        <nav class="set-tabs" id="set-tabs"></nav>
+        <div class="set-body" id="set-body"></div>
+      </div>
+      <menu><button class="ghost" id="set-reset" title="Restore all settings to defaults">Reset to defaults</button><button id="set-close">Done</button></menu>
     </dialog>
 
     <dialog id="help">
@@ -64,10 +71,13 @@
           <tr><td>Sync</td><td><kbd>E</kbd></td><td><kbd>P</kbd></td></tr>
           <tr><td>Nudge − / +</td><td><kbd>A</kbd> <kbd>S</kbd></td><td><kbd>K</kbd> <kbd>L</kbd></td></tr>
           <tr><td>Headphone cue</td><td><kbd>Z</kbd></td><td><kbd>M</kbd></td></tr>
+          <tr><td>Hot cues 1–4</td><td><kbd>F1</kbd>–<kbd>F4</kbd></td><td><kbd>F5</kbd>–<kbd>F8</kbd></td></tr>
           <tr><td>Crossfader left / centre / right</td><td colspan="2"><kbd>←</kbd> <kbd>↓</kbd> <kbd>→</kbd></td></tr>
           <tr><td>Soundboard pads 1–8 / 9–16</td><td colspan="2"><kbd>1</kbd>–<kbd>8</kbd> / <kbd>Shift</kbd>+<kbd>1</kbd>–<kbd>8</kbd></td></tr>
+          <tr><td>Load selected track to deck A / B</td><td colspan="2"><kbd>Shift</kbd>+<kbd>←</kbd> / <kbd>Shift</kbd>+<kbd>→</kbd></td></tr>
+          <tr><td>Move selection in tracklist</td><td colspan="2"><kbd>Shift</kbd>+<kbd>↑</kbd> / <kbd>Shift</kbd>+<kbd>↓</kbd></td></tr>
         </table>
-        <p class="hint">Drag the platter to scratch. Drop audio files onto a deck or a pad to load them. Double-click a knob to reset it.</p>
+        <p class="hint">Drag the platter to scratch. Click an empty hot cue to set it, right-click to clear it. Drop files or folders onto a deck, a pad or the tracklist. Double-click a knob or fader to reset it.</p>
         <menu><button class="ghost">Close</button></menu>
       </form>
     </dialog>

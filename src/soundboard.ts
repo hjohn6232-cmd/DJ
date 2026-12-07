@@ -1,6 +1,8 @@
-// Soundboard: 16 pads playing the user's own sounds. Pad setup is remembered.
+// Soundboard: 16 pads playing the user's own sounds, organised in presets.
+// Edits save into the selected preset automatically.
 import { ctl, padLoad, toast } from "./api";
-import { el } from "./widgets";
+import { readStore, writeStore } from "./store";
+import { confirmBox, el, promptText, showMenu } from "./widgets";
 
 type Mode = "oneShot" | "loop" | "gate";
 interface PadCfg {
@@ -9,22 +11,31 @@ interface PadCfg {
   mode: Mode;
   volume: number;
 }
+interface Preset {
+  id: string;
+  name: string;
+  pads: PadCfg[];
+}
+interface SbData {
+  current: string;
+  presets: Preset[];
+}
 
 const COUNT = 16;
-const STORE = "opendeck.pads";
 const MODE_BADGE: Record<Mode, string> = { oneShot: "1×", loop: "∞", gate: "hold" };
 const AUDIO_EXT = ["mp3", "wav", "flac", "m4a", "aac", "mp4", "ogg"];
+const NEW = "__new__";
+const emptyPad = (): PadCfg => ({ path: null, name: "", mode: "oneShot", volume: 1 });
+const emptyPads = () => Array.from({ length: COUNT }, emptyPad);
+const newId = () => Math.random().toString(36).slice(2, 10);
 
 export class Soundboard {
-  private cfg: PadCfg[];
+  private data: SbData = { current: "", presets: [] };
   private els: HTMLElement[] = [];
   private held = new Set<number>();
+  private sel = document.getElementById("sb-preset") as HTMLSelectElement;
 
   constructor(root: HTMLElement) {
-    const saved = JSON.parse(localStorage.getItem(STORE) ?? "[]") as Partial<PadCfg>[];
-    this.cfg = Array.from({ length: COUNT }, (_, i) => ({
-      path: null, name: "", mode: "oneShot" as Mode, volume: 1, ...saved[i],
-    }));
     for (let i = 0; i < COUNT; i++) {
       const p = el("div", "pad");
       p.addEventListener("pointerdown", (e) => {
@@ -40,27 +51,106 @@ export class Soundboard {
       });
       this.els.push(p);
       root.append(p);
-      this.render(i);
     }
+    this.sel.addEventListener("change", () => {
+      const v = this.sel.value;
+      this.sel.blur();
+      if (v === NEW) this.saveAs(true);
+      else this.switchTo(v);
+    });
+    document.getElementById("sb-save")!.addEventListener("click", () => this.rename());
+    document.getElementById("sb-saveas")!.addEventListener("click", () => this.saveAs(false));
+    document.getElementById("sb-delete")!.addEventListener("click", () => this.remove());
   }
 
-  /** Load saved sounds into the engine (call after audio starts). */
+  private get preset(): Preset {
+    return this.data.presets.find((p) => p.id === this.data.current) ?? this.data.presets[0];
+  }
+  private get cfg(): PadCfg[] {
+    return this.preset.pads;
+  }
+
+  /** Read presets and load the current one into the engine (call after audio starts). */
   async restore() {
+    this.data = await readStore<SbData>("soundboard", { current: "", presets: [] });
+    if (!this.data.presets.length) {
+      // Migrate pads from the first build.
+      const old = JSON.parse(localStorage.getItem("opendeck.pads") ?? "[]") as Partial<PadCfg>[];
+      const pads = emptyPads().map((p, i) => ({ ...p, ...old[i] }));
+      this.data.presets.push({ id: newId(), name: "Default", pads });
+      localStorage.removeItem("opendeck.pads");
+    }
+    if (!this.data.presets.some((p) => p.id === this.data.current)) this.data.current = this.data.presets[0].id;
+    this.save();
+    await this.applyPreset();
+  }
+
+  /** Re-send every pad of the current preset to the engine (also after an audio restart). */
+  async applyPreset() {
+    this.renderPresets();
+    ctl({ t: "padStopAll" });
     for (let i = 0; i < COUNT; i++) {
       const c = this.cfg[i];
       ctl({ t: "padMode", pad: i, mode: c.mode });
       ctl({ t: "padVolume", pad: i, v: c.volume });
-      if (c.path) {
-        try {
-          await padLoad(i, c.path);
-        } catch {
-          // File moved or deleted: keep the slot, mark it missing.
-          c.name = `${c.name} (missing)`;
-          c.path = null;
-          this.render(i);
-        }
+      try {
+        await padLoad(i, c.path);
+      } catch {
+        // File moved or deleted: keep the slot, mark it missing (not saved, so it recovers if the file returns).
+        this.render(i, true);
+        continue;
       }
+      this.render(i);
     }
+  }
+
+  private async switchTo(id: string) {
+    if (id === this.data.current) return;
+    this.data.current = id;
+    this.save();
+    await this.applyPreset();
+  }
+
+  private async saveAs(empty: boolean) {
+    const name = await promptText(empty ? "New empty preset" : "Save pads as a new preset", empty ? `Preset ${this.data.presets.length + 1}` : `${this.preset.name} (copy)`, "Create");
+    if (!name) {
+      this.renderPresets();
+      return;
+    }
+    const pads = empty ? emptyPads() : this.cfg.map((p) => ({ ...p }));
+    const p = { id: newId(), name, pads };
+    this.data.presets.push(p);
+    this.data.current = p.id;
+    this.save();
+    await this.applyPreset();
+  }
+
+  private async rename() {
+    const name = await promptText("Rename preset", this.preset.name, "Rename");
+    if (!name) return;
+    this.preset.name = name;
+    this.save();
+    this.renderPresets();
+  }
+
+  private async remove() {
+    if (this.data.presets.length <= 1) {
+      toast("This is the only preset. Use “Clear pad” on each pad, or create another preset first.");
+      return;
+    }
+    if (!(await confirmBox(`Delete the preset “${this.preset.name}”? Your sound files are not touched.`, "Delete"))) return;
+    this.data.presets = this.data.presets.filter((p) => p !== this.preset);
+    this.data.current = this.data.presets[0].id;
+    this.save();
+    await this.applyPreset();
+  }
+
+  private renderPresets() {
+    this.sel.replaceChildren(
+      ...this.data.presets.map((p) => new Option(p.name, p.id)),
+      new Option("+ New empty preset…", NEW),
+    );
+    this.sel.value = this.data.current;
   }
 
   press(i: number) {
@@ -103,11 +193,16 @@ export class Soundboard {
 
   private async clear(i: number) {
     await padLoad(i, null);
-    this.cfg[i] = { path: null, name: "", mode: "oneShot", volume: 1 };
+    this.cfg[i] = emptyPad();
     ctl({ t: "padMode", pad: i, mode: "oneShot" });
     ctl({ t: "padVolume", pad: i, v: 1 });
     this.save();
     this.render(i);
+  }
+
+  private async rename1(i: number) {
+    const name = await promptText("Pad name", this.cfg[i].name, "Rename");
+    if (name) this.set(i, { name });
   }
 
   private set(i: number, patch: Partial<PadCfg>) {
@@ -119,48 +214,33 @@ export class Soundboard {
   }
 
   private menu(i: number, x: number, y: number) {
-    document.querySelector(".menu")?.remove();
-    const m = el("div", "menu");
-    const item = (label: string, fn: () => void, sel = false) => {
-      const d = el("div", sel ? "sel" : "", label);
-      d.addEventListener("click", () => {
-        m.remove();
-        fn();
-      });
-      m.append(d);
-    };
     const c = this.cfg[i];
-    item(c.path ? "Replace sound…" : "Load sound…", () => this.pick(i));
-    m.append(el("hr"));
-    item("One-shot", () => this.set(i, { mode: "oneShot" }), c.mode === "oneShot");
-    item("Loop (press to toggle)", () => this.set(i, { mode: "loop" }), c.mode === "loop");
-    item("Gate (plays while held)", () => this.set(i, { mode: "gate" }), c.mode === "gate");
-    m.append(el("hr"));
-    for (const v of [0.25, 0.5, 0.75, 1, 1.25]) item(`Volume ${v * 100}%`, () => this.set(i, { volume: v }), c.volume === v);
-    if (c.path) {
-      m.append(el("hr"));
-      item("Clear pad", () => this.clear(i));
-    }
-    document.body.append(m);
-    const r = m.getBoundingClientRect();
-    m.style.left = `${Math.min(x, innerWidth - r.width - 4)}px`;
-    m.style.top = `${Math.min(y, innerHeight - r.height - 4)}px`;
-    setTimeout(() => addEventListener("pointerdown", (e) => !m.contains(e.target as Node) && m.remove(), { once: true }));
+    showMenu(x, y, [
+      { label: c.path ? "Replace sound…" : "Load sound…", action: () => this.pick(i) },
+      ...(c.path ? [{ label: "Rename…", action: () => this.rename1(i) }] : []),
+      "-",
+      { label: "One-shot", selected: c.mode === "oneShot", action: () => this.set(i, { mode: "oneShot" }) },
+      { label: "Loop (press to toggle)", selected: c.mode === "loop", action: () => this.set(i, { mode: "loop" }) },
+      { label: "Gate (plays while held)", selected: c.mode === "gate", action: () => this.set(i, { mode: "gate" }) },
+      "-",
+      ...[0.25, 0.5, 0.75, 1, 1.25].map((v) => ({ label: `Volume ${v * 100}%`, selected: c.volume === v, action: () => this.set(i, { volume: v }) })),
+      ...(c.path ? ["-" as const, { label: "Clear pad", danger: true, action: () => this.clear(i) }] : []),
+    ]);
   }
 
-  private render(i: number) {
+  private render(i: number, missing = false) {
     const c = this.cfg[i];
     const p = this.els[i];
-    p.className = "pad " + (c.path ? "loaded" : "empty");
+    p.className = "pad " + (c.path && !missing ? "loaded" : "empty");
     const key = i < 8 ? `${i + 1}` : `⇧${i - 7}`;
     const top = el("div", "n");
     top.append(el("span", "", key), el("span", "", c.path ? `${MODE_BADGE[c.mode]} ${Math.round(c.volume * 100)}%` : ""));
-    p.replaceChildren(top, el("div", "nm", c.name || "empty"));
+    p.replaceChildren(top, el("div", "nm", missing ? `${c.name} (missing)` : c.name || "empty"));
     p.title = c.path ?? "Click or right-click to load your own sound";
   }
 
   private save() {
-    localStorage.setItem(STORE, JSON.stringify(this.cfg));
+    writeStore("soundboard", this.data);
   }
 
   /** Light up pads that are playing (bitmask from the engine). */

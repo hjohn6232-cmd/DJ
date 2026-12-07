@@ -18,6 +18,7 @@ export interface DeckSnap {
   playing: boolean;
   sync: boolean;
   level: number;
+  hotcues: (number | null)[];
 }
 export interface Snapshot {
   decks: [DeckSnap, DeckSnap];
@@ -46,7 +47,7 @@ export type Ctl = { t: string; [k: string]: unknown };
 // Mixer settings are remembered so they can be re-sent when the audio device restarts.
 const STICKY = new Set([
   "rate", "gain", "eq", "filter", "fader", "pfl", "xfader", "xfCurve", "xfReverse",
-  "master", "phones", "cueMix", "cueRouting", "padVolume", "padMode", "padsVolume",
+  "master", "phones", "cueMix", "cueRouting", "padVolume", "padMode", "padsVolume", "motor", "hotCuePlays",
 ]);
 const sticky = new Map<string, Ctl>();
 

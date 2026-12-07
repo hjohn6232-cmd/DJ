@@ -111,3 +111,77 @@ export const fmtTime = (s: number) => {
   const t = Math.floor((s % 1) * 10);
   return `${m}:${String(sec).padStart(2, "0")}.${t}`;
 };
+
+// ---------- menus & prompts ----------
+
+export type MenuItem = { label: string; action: () => void; selected?: boolean; danger?: boolean } | "-";
+
+/** Small context menu at the pointer. Closes on any outside click or Escape. */
+export function showMenu(x: number, y: number, items: MenuItem[]) {
+  document.querySelector(".menu")?.remove();
+  const m = el("div", "menu");
+  for (const it of items) {
+    if (it === "-") {
+      m.append(el("hr"));
+      continue;
+    }
+    const d = el("div", (it.selected ? "sel " : "") + (it.danger ? "danger" : ""), it.label);
+    d.addEventListener("click", () => {
+      m.remove();
+      it.action();
+    });
+    m.append(d);
+  }
+  document.body.append(m);
+  const r = m.getBoundingClientRect();
+  m.style.left = `${Math.max(4, Math.min(x, innerWidth - r.width - 4))}px`;
+  m.style.top = `${Math.max(4, Math.min(y, innerHeight - r.height - 4))}px`;
+  const close = (e: Event) => {
+    if (e instanceof KeyboardEvent && e.key !== "Escape") return;
+    if (e instanceof PointerEvent && m.contains(e.target as Node)) return;
+    m.remove();
+    removeEventListener("pointerdown", close, true);
+    removeEventListener("keydown", close, true);
+  };
+  setTimeout(() => {
+    addEventListener("pointerdown", close, true);
+    addEventListener("keydown", close, true);
+  });
+}
+
+/** Ask for a line of text in a small modal. Resolves null if cancelled. */
+export function promptText(title: string, value = "", okLabel = "OK"): Promise<string | null> {
+  return new Promise((resolve) => {
+    const d = el("dialog", "prompt");
+    const f = el("form");
+    f.method = "dialog";
+    const h = el("h2", "", title);
+    const input = el("input", "text");
+    input.value = value;
+    input.maxLength = 80;
+    const menu = el("menu");
+    const cancel = el("button", "ghost", "Cancel");
+    cancel.value = "cancel";
+    cancel.type = "button";
+    cancel.addEventListener("click", () => d.close("cancel"));
+    const ok = el("button", "", okLabel);
+    ok.value = "ok";
+    menu.append(cancel, ok);
+    f.append(h, input, menu);
+    d.append(f);
+    document.body.append(d);
+    d.addEventListener("close", () => {
+      const v = input.value.trim();
+      d.remove();
+      resolve(d.returnValue === "ok" && v ? v : null);
+    });
+    d.showModal();
+    input.select();
+  });
+}
+
+/** Yes/no confirmation using the native dialog. */
+export async function confirmBox(message: string, okLabel = "OK"): Promise<boolean> {
+  const { ask } = await import("@tauri-apps/plugin-dialog");
+  return ask(message, { title: "OpenDeck", kind: "warning", okLabel, cancelLabel: "Cancel" });
+}

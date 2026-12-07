@@ -1,23 +1,43 @@
 // OpenDeck UI entry point.
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { AudioStatus, ctl, listDevices, poll, resendSticky, startAudio, toast } from "./api";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { AudioStatus, ctl, poll, resendSticky, startAudio, toast } from "./api";
 import { Deck } from "./deck";
+import { Library } from "./library";
 import { Mixer } from "./mixer";
+import { initSettingsDialog, loadSettings, onSettingChange, settings, Settings } from "./settings";
 import { Soundboard } from "./soundboard";
-import { knob } from "./widgets";
+import { flushStores } from "./store";
+import { confirmBox, knob } from "./widgets";
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
+
+await loadSettings();
 
 const decks = [0, 1].map((i) => new Deck(i, $(`deck-${i}`), $<HTMLCanvasElement>(`wave-${i}`)));
 const mixer = new Mixer($("mixer"));
 const pads = new Soundboard($("pads"));
+const library = new Library($("library"));
 $("sb-vol").append(knob({ label: "VOL", value: 1, max: 1.5, reset: 1, small: true, onChange: (v) => ctl({ t: "padsVolume", v }) }).el);
 $("sb-stop").addEventListener("click", () => pads.stopAll());
+$("btn-help").addEventListener("click", () => $<HTMLDialogElement>("help").showModal());
+initSettingsDialog();
+
+// ---------- tracklist <-> decks ----------
+library.onLoad = (deck, path) => {
+  if (deck === null) {
+    // Double-click: prefer an empty deck, then any deck that is not playing.
+    deck = decks.find((d) => !d.info && !d.snap.playing)?.idx ?? decks.find((d) => !d.snap.playing)?.idx ?? null;
+    if (deck === null) {
+      toast("Both decks are playing. Pause one first, or use the A/B buttons.");
+      return;
+    }
+  }
+  decks[deck].load(path);
+};
+decks.forEach((d) => (d.onLoaded = (path, info) => library.trackLoaded(d.idx, path, info)));
 
 // ---------- audio device ----------
-const SETTINGS = "opendeck.audio";
-interface AudioSettings { device: string | null; routing: string | null }
-const settings: AudioSettings = { device: null, routing: null, ...JSON.parse(localStorage.getItem(SETTINGS) ?? "{}") };
 let status: AudioStatus | null = null;
 
 async function bootAudio() {
@@ -26,37 +46,86 @@ async function bootAudio() {
     status = await startAudio(settings.device);
     el.classList.remove("err");
     el.textContent = `${status.device} · ${status.sample_rate / 1000} kHz · ${status.channels} ch · ~${status.buffer_ms.toFixed(1)} ms buffer`;
-    if (settings.routing) ctl({ t: "cueRouting", mode: settings.routing });
+    applyRouting();
     await resendSticky();
   } catch (e) {
     status = null;
     el.classList.add("err");
-    el.textContent = `Audio error: ${e}. Open settings (⚙) to pick another device.`;
+    el.textContent = `Audio error: ${e}. Open ⚙ Settings → Audio to pick another device.`;
   }
 }
 
-const dlg = $<HTMLDialogElement>("settings");
-$("btn-settings").addEventListener("click", async () => {
-  const sel = $<HTMLSelectElement>("set-device");
-  sel.replaceChildren(new Option("System default", ""));
-  for (const d of await listDevices()) {
-    sel.add(new Option(`${d.name} (${d.channels} ch, ${d.sample_rate / 1000} kHz)`, d.name));
+function applyRouting() {
+  const mode = settings.routing === "auto" ? (status && status.channels >= 4 ? "outputs34" : "off") : settings.routing;
+  ctl({ t: "cueRouting", mode });
+}
+
+// ---------- settings → UI ----------
+const SIZES = { s: 0.7, m: 1, l: 1.35 };
+function applySetting(k: keyof Settings) {
+  const root = document.documentElement.style;
+  switch (k) {
+    case "device":
+      bootAudio().then(() => pads.applyPreset());
+      break;
+    case "routing":
+      applyRouting();
+      break;
+    case "pitchRange":
+      decks.forEach((d) => d.setRange(settings.pitchRange));
+      break;
+    case "hotcuePlays":
+      ctl({ t: "hotCuePlays", on: settings.hotcuePlays });
+      break;
+    case "motorStart":
+    case "motorStop":
+      ctl({ t: "motor", start: settings.motorStart, stop: settings.motorStop });
+      break;
+    case "colorA":
+    case "colorB":
+      root.setProperty("--a", settings.colorA);
+      root.setProperty("--b", settings.colorB);
+      decks.forEach((d) => d.invalidate());
+      break;
+    case "waveSize":
+      root.setProperty("--wave-scale", String(SIZES[settings.waveSize]));
+      break;
+    case "bottomSize":
+      root.setProperty("--bottom-scale", String(SIZES[settings.bottomSize]));
+      break;
+    case "bottomLayout":
+      document.body.classList.toggle("split", settings.bottomLayout === "split");
+      break;
+    case "showKeyHints":
+      document.body.classList.toggle("no-hints", !settings.showKeyHints);
+      break;
+    case "uiScale":
+      getCurrentWebview().setZoom(settings.uiScale).catch(() => {});
+      break;
   }
-  sel.value = settings.device ?? "";
-  const routing = $<HTMLSelectElement>("set-routing");
-  routing.value = settings.routing ?? (status && status.channels >= 4 ? "outputs34" : "off");
-  $("set-info").textContent = status
-    ? `Current: ${status.device}, ${status.channels} output channels. Controllers like the DDJ-FLX2 have 4 channels: master on 1/2 and headphones on 3/4.`
-    : "";
-  dlg.showModal();
-});
-$("btn-help").addEventListener("click", () => $<HTMLDialogElement>("help").showModal());
-dlg.addEventListener("close", async () => {
-  if (dlg.returnValue !== "apply") return;
-  settings.device = $<HTMLSelectElement>("set-device").value || null;
-  settings.routing = $<HTMLSelectElement>("set-routing").value;
-  localStorage.setItem(SETTINGS, JSON.stringify(settings));
-  await bootAudio();
+}
+onSettingChange(applySetting);
+for (const k of ["pitchRange", "hotcuePlays", "motorStart", "colorA", "waveSize", "bottomSize", "bottomLayout", "showKeyHints", "uiScale"] as const) {
+  applySetting(k);
+}
+
+// ---------- bottom panel tabs ----------
+function showTab(tab: string) {
+  $("bottom").dataset.tab = tab;
+  document.querySelectorAll<HTMLElement>("#bottom-tabs button").forEach((b) => b.classList.toggle("on", b.dataset.tab === tab));
+}
+document.querySelectorAll<HTMLElement>("#bottom-tabs button").forEach((b) =>
+  b.addEventListener("click", () => showTab(b.dataset.tab!)),
+);
+showTab("library");
+
+// ---------- window buttons ----------
+const win = getCurrentWindow();
+$("win-min").addEventListener("click", () => win.minimize());
+$("win-close").addEventListener("click", async () => {
+  if (decks.some((d) => d.snap.playing) && !(await confirmBox("A deck is still playing. Quit OpenDeck?", "Quit"))) return;
+  await flushStores();
+  await win.destroy();
 });
 
 // ---------- state polling + drawing ----------
@@ -65,7 +134,10 @@ async function loop() {
     try {
       const s = await poll();
       if (s) {
-        decks.forEach((d, i) => d.update(s.decks[i]));
+        decks.forEach((d, i) => {
+          d.update(s.decks[i]);
+          library.observe(i, s.decks[i]);
+        });
         mixer.meters([s.decks[0].level, s.decks[1].level]);
         pads.update(s.pads);
         $("vu-ml").style.setProperty("--v", `${Math.min(100, s.master[0] * 100)}%`);
@@ -86,15 +158,25 @@ const deckKeys = (d: number, cue: string, play: string, sync: string, nl: string
   keys[cue] = { down: () => ctl({ t: "cuePress", deck: d }), up: () => ctl({ t: "cueRelease", deck: d }) };
   keys[play] = { down: () => ctl({ t: "play", deck: d }) };
   keys[sync] = { down: () => ctl({ t: "sync", deck: d, on: !decks[d].snap.sync }) };
-  keys[nl] = { down: () => ctl({ t: "nudge", deck: d, v: -0.04 }), up: () => ctl({ t: "nudge", deck: d, v: 0 }) };
-  keys[nr] = { down: () => ctl({ t: "nudge", deck: d, v: 0.04 }), up: () => ctl({ t: "nudge", deck: d, v: 0 }) };
+  keys[nl] = { down: () => decks[d].nudge(-1), up: () => decks[d].nudge(0) };
+  keys[nr] = { down: () => decks[d].nudge(1), up: () => decks[d].nudge(0) };
   keys[pfl] = { down: () => mixer.togglePfl(d) };
 };
 deckKeys(0, "KeyQ", "KeyW", "KeyE", "KeyA", "KeyS", "KeyZ");
 deckKeys(1, "KeyI", "KeyO", "KeyP", "KeyK", "KeyL", "KeyM");
+for (let i = 0; i < 4; i++) {
+  keys[`F${i + 1}`] = { down: () => decks[0].hotCue(i) };
+  keys[`F${i + 5}`] = { down: () => decks[1].hotCue(i) };
+}
 keys.ArrowLeft = { down: () => mixer.setXfader(0) };
 keys.ArrowDown = { down: () => mixer.setXfader(0.5) };
 keys.ArrowRight = { down: () => mixer.setXfader(1) };
+const shiftKeys: Record<string, () => void> = {
+  ArrowLeft: () => library.loadSelected(0),
+  ArrowRight: () => library.loadSelected(1),
+  ArrowUp: () => library.moveSelection(-1),
+  ArrowDown: () => library.moveSelection(1),
+};
 
 const padOf = (e: KeyboardEvent) => {
   const m = /^Digit([1-8])$/.exec(e.code);
@@ -103,9 +185,17 @@ const padOf = (e: KeyboardEvent) => {
 const heldPads = new Map<string, number>();
 
 addEventListener("keydown", (e) => {
-  if (e.repeat || e.ctrlKey || e.altKey || e.metaKey) return;
+  if (/^F([5-9]|1[0-2])$/.test(e.code) || e.code === "F1") e.preventDefault(); // no reload / browser help
+  if (e.ctrlKey || e.altKey || e.metaKey) return;
   if (document.querySelector("dialog[open]")) return;
-  if ((e.target as HTMLElement).tagName === "SELECT") return;
+  const tag = (e.target as HTMLElement).tagName;
+  if (tag === "SELECT" || tag === "INPUT" && (e.target as HTMLInputElement).type !== "range") return;
+  if (e.shiftKey && shiftKeys[e.code]) {
+    shiftKeys[e.code]();
+    e.preventDefault();
+    return;
+  }
+  if (e.repeat) return;
   const pad = padOf(e);
   if (pad >= 0) {
     heldPads.set(e.code, pad);
@@ -136,20 +226,22 @@ addEventListener("blur", () => {
 });
 addEventListener("contextmenu", (e) => e.preventDefault());
 
-// ---------- drag & drop files ----------
-function dropTarget(x: number, y: number): { deck?: number; pad?: number } {
+// ---------- drag & drop files from Explorer ----------
+type Target = { deck?: number; pad?: number; library?: boolean };
+function dropTarget(x: number, y: number): Target {
   const dpr = devicePixelRatio || 1;
   const el = document.elementFromPoint(x / dpr, y / dpr);
   const deckEl = el?.closest<HTMLElement>(".deck");
   if (deckEl) return { deck: Number(deckEl.dataset.deck) };
-  for (let i = 0; i < 16; i++) if (pads.padElement(i).contains(el)) return { pad: i };
   const wave = el?.closest("canvas.wave");
   if (wave) return { deck: wave.id === "wave-0" ? 0 : 1 };
+  for (let i = 0; i < 16; i++) if (pads.padElement(i).contains(el)) return { pad: i };
+  if (library.contains(el)) return { library: true };
   return {};
 }
 function clearDropHighlights() {
   decks.forEach((d) => d.setDropHighlight(false));
-  document.querySelectorAll(".pad.drop").forEach((p) => p.classList.remove("drop"));
+  document.querySelectorAll(".pad.drop, #library.drop").forEach((p) => p.classList.remove("drop"));
 }
 getCurrentWebview().onDragDropEvent(async (ev) => {
   const p = ev.payload;
@@ -158,19 +250,18 @@ getCurrentWebview().onDragDropEvent(async (ev) => {
     const t = dropTarget(p.position.x, p.position.y);
     if (t.deck !== undefined) decks[t.deck].setDropHighlight(true);
     if (t.pad !== undefined) pads.padElement(t.pad).classList.add("drop");
+    if (t.library) $("library").classList.add("drop");
   } else if (p.type === "drop") {
     const t = dropTarget(p.position.x, p.position.y);
-    const file = p.paths[0];
-    if (!file) return;
-    if (t.deck !== undefined) await decks[t.deck].load(file);
-    else if (t.pad !== undefined) await pads.load(t.pad, file);
-    else toast("Drop onto a deck or a soundboard pad");
+    if (!p.paths.length) return;
+    if (t.library) await library.addPaths(p.paths);
+    else if (t.deck !== undefined) await decks[t.deck].load(p.paths[0]);
+    else if (t.pad !== undefined) await pads.load(t.pad, p.paths[0]);
+    else toast("Drop onto a deck, a soundboard pad or the tracklist");
   }
 });
 
 // ---------- start ----------
-(async () => {
-  await bootAudio();
-  await pads.restore();
-  loop();
-})();
+await bootAudio();
+await Promise.all([pads.restore(), library.init()]);
+loop();

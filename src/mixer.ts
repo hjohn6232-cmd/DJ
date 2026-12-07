@@ -1,29 +1,44 @@
 // 2-channel mixer: trim, 3-band EQ, filter, headphone cue, faders, crossfader.
 import { ctl } from "./api";
-import { eqGain, el, knob, trimGain, vslider } from "./widgets";
+import { onSettingChange, setSetting, settings } from "./settings";
+import { eqGain, el, Knob, knob, trimGain, vslider } from "./widgets";
 
-const DECK_COLORS = ["#2fd6c3", "#ff9f2e"];
+const DECK_COLORS = ["var(--a)", "var(--b)"];
+/** EQ knob → gain, honouring the "kill at minimum" setting (otherwise the floor is −26 dB). */
+const eq = (v: number) => (settings.eqKill ? eqGain(v) : Math.max(0.05, eqGain(v)));
 
 export class Mixer {
   private vu: HTMLElement[] = [];
   private cueBtns: HTMLButtonElement[] = [];
+  private eqKnobs: Knob[][] = [[], []];
   private pfl = [false, false];
+  private curve = el("select");
   xfader!: HTMLInputElement;
 
   constructor(root: HTMLElement) {
     const strips = el("div", "strips");
     strips.append(this.strip(0), this.masterCol(), this.strip(1));
     root.append(strips, this.crossfader());
+    onSettingChange((k) => {
+      if (k === "eqKill") this.eqKnobs.forEach((ks, d) => ks.forEach((kn, band) => ctl({ t: "eq", deck: d, band, v: eq(kn.get()) })));
+      if (k === "xfCurve") this.applyCurve();
+    });
+    this.applyCurve();
   }
 
   private strip(d: number) {
     const s = el("div", "strip");
     const c = DECK_COLORS[d];
+    const band = (label: string, b: number) => {
+      const k = knob({ label, value: 0.5, color: c, onChange: (v) => ctl({ t: "eq", deck: d, band: b, v: eq(v) }) });
+      this.eqKnobs[d][b] = k;
+      return k.el;
+    };
     s.append(
       knob({ label: "TRIM", value: 0.5, color: c, small: true, onChange: (v) => ctl({ t: "gain", deck: d, v: trimGain(v) }) }).el,
-      knob({ label: "HI", value: 0.5, color: c, onChange: (v) => ctl({ t: "eq", deck: d, band: 2, v: eqGain(v) }) }).el,
-      knob({ label: "MID", value: 0.5, color: c, onChange: (v) => ctl({ t: "eq", deck: d, band: 1, v: eqGain(v) }) }).el,
-      knob({ label: "LOW", value: 0.5, color: c, onChange: (v) => ctl({ t: "eq", deck: d, band: 0, v: eqGain(v) }) }).el,
+      band("HI", 2),
+      band("MID", 1),
+      band("LOW", 0),
       knob({ label: "FILTER", min: -1, max: 1, value: 0, color: "#ffd23f", onChange: (v) => ctl({ t: "filter", deck: d, v }) }).el,
     );
     const cue = el("button", "cue-btn", "CUE");
@@ -35,6 +50,10 @@ export class Mixer {
     const fader = vslider(0, 1, 0.001, 1, true);
     fader.style.accentColor = c;
     fader.addEventListener("input", () => ctl({ t: "fader", deck: d, v: Math.pow(Number(fader.value), 1.5) }));
+    fader.addEventListener("dblclick", () => {
+      fader.value = "1";
+      ctl({ t: "fader", deck: d, v: 1 });
+    });
     const vu = el("div", "meter v");
     this.vu[d] = vu;
     row.append(fader, vu);
@@ -60,12 +79,11 @@ export class Mixer {
 
   private crossfader() {
     const row = el("div", "xf");
-    const curve = el("select");
-    curve.title = "Crossfader curve";
-    for (const [v, l] of [["smooth", "Smooth"], ["dipless", "Dipless"], ["scratch", "Scratch"]]) curve.add(new Option(l, v));
-    curve.addEventListener("change", () => {
-      ctl({ t: "xfCurve", curve: curve.value });
-      curve.blur();
+    this.curve.title = "Crossfader curve";
+    for (const [v, l] of [["smooth", "Smooth"], ["dipless", "Dipless"], ["scratch", "Scratch"]]) this.curve.add(new Option(l, v));
+    this.curve.addEventListener("change", () => {
+      setSetting("xfCurve", this.curve.value as typeof settings.xfCurve);
+      this.curve.blur();
     });
     this.xfader = el("input");
     this.xfader.type = "range";
@@ -84,8 +102,13 @@ export class Mixer {
       rev.classList.toggle("on", reversed);
       ctl({ t: "xfReverse", on: reversed });
     });
-    row.append(curve, this.xfader, rev);
+    row.append(this.curve, this.xfader, rev);
     return row;
+  }
+
+  private applyCurve() {
+    this.curve.value = settings.xfCurve;
+    ctl({ t: "xfCurve", curve: settings.xfCurve });
   }
 
   setXfader(v: number) {

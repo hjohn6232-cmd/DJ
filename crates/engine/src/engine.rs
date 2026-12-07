@@ -20,7 +20,7 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    deck::Deck,
+    deck::{Deck, HOTCUES},
     dsp::{Param, soft_clip},
     mixer::{Channel, XfCurve, xfade_gains},
     soundboard::{PADS, Pad, PadMode},
@@ -73,6 +73,17 @@ pub enum Ctl {
     PadMode { pad: usize, mode: PadMode },
     PadsVolume { v: f32 },
     PadStopAll,
+    /// Hot cue pad press: set if empty, jump if set.
+    HotCue { deck: usize, idx: usize },
+    HotCueClear { deck: usize, idx: usize },
+    /// Restore a saved hot cue (sec < 0 clears it).
+    HotCueSet { deck: usize, idx: usize, sec: f64 },
+    /// Restore a saved main cue point.
+    CueSet { deck: usize, sec: f64 },
+    /// Motor start / brake time constants in seconds.
+    Motor { start: f64, stop: f64 },
+    /// Whether a hot cue pressed while paused starts playback.
+    HotCuePlays { on: bool },
 }
 
 pub enum Command {
@@ -115,6 +126,7 @@ pub struct DeckShared {
     pub playing: AtomicBool,
     pub sync: AtomicBool,
     pub level: Peak,
+    pub hotcues: [AtomicF64; HOTCUES],
 }
 
 #[derive(Default)]
@@ -135,6 +147,8 @@ pub struct DeckSnapshot {
     pub playing: bool,
     pub sync: bool,
     pub level: f32,
+    /// Hot cue positions in seconds (null = empty).
+    pub hotcues: Vec<Option<f64>>,
 }
 
 #[derive(Serialize)]
@@ -154,6 +168,7 @@ impl Shared {
             playing: s.playing.load(Relaxed),
             sync: s.sync.load(Relaxed),
             level: s.level.take(),
+            hotcues: s.hotcues.iter().map(|h| Some(h.get()).filter(|v| v.is_finite())).collect(),
         };
         Snapshot {
             decks: [d(&self.decks[0]), d(&self.decks[1])],
@@ -259,6 +274,17 @@ impl Mix {
             }
             Ctl::PadsVolume { v } => self.pads_volume.target = v.clamp(0.0, 2.0),
             Ctl::PadStopAll => self.pads.iter_mut().for_each(Pad::stop),
+            Ctl::HotCue { deck, idx } if deck_ok(deck) => self.decks[deck].hot_cue(idx),
+            Ctl::HotCueClear { deck, idx } if deck_ok(deck) => self.decks[deck].hot_cue_clear(idx),
+            Ctl::HotCueSet { deck, idx, sec } if deck_ok(deck) => self.decks[deck].hot_cue_set(idx, sec),
+            Ctl::CueSet { deck, sec } if deck_ok(deck) => self.decks[deck].set_cue(sec),
+            Ctl::Motor { start, stop } => {
+                for d in &mut self.decks {
+                    d.start_tau = start.clamp(0.001, 3.0);
+                    d.stop_tau = stop.clamp(0.001, 3.0);
+                }
+            }
+            Ctl::HotCuePlays { on } => self.decks.iter_mut().for_each(|d| d.hotcue_plays = on),
             _ => {}
         }
     }
@@ -408,6 +434,9 @@ impl Mix {
             s.rate.set(d.rate);
             s.playing.store(d.playing, Relaxed);
             s.sync.store(d.sync, Relaxed);
+            for (h, v) in s.hotcues.iter().zip(d.hotcues) {
+                h.set(v / sr);
+            }
         }
         let mut bits = 0u32;
         for (i, p) in self.pads.iter().enumerate() {

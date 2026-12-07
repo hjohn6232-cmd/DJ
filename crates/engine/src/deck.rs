@@ -9,6 +9,7 @@ use crate::track::Track;
 const SCRATCH_TAU: f64 = 0.012;
 /// Motor time constant (start/stop/return after scratch).
 const MOTOR_TAU: f64 = 0.008;
+pub const HOTCUES: usize = 8;
 
 pub struct Deck {
     pub track: Option<Arc<Track>>,
@@ -26,6 +27,13 @@ pub struct Deck {
     pub cue: f64,
     cue_preview: bool,
     pub sync: bool,
+    /// Hot cues in source frames (NaN = empty).
+    pub hotcues: [f64; HOTCUES],
+    /// Motor time constants in seconds (vinyl start / brake feel).
+    pub start_tau: f64,
+    pub stop_tau: f64,
+    /// Pressing a hot cue while paused starts playback (Serato-style).
+    pub hotcue_plays: bool,
 }
 
 impl Default for Deck {
@@ -42,6 +50,10 @@ impl Default for Deck {
             cue: 0.0,
             cue_preview: false,
             sync: false,
+            hotcues: [f64::NAN; HOTCUES],
+            start_tau: MOTOR_TAU,
+            stop_tau: MOTOR_TAU,
+            hotcue_plays: true,
         }
     }
 }
@@ -56,6 +68,7 @@ impl Deck {
         self.speed = 0.0;
         self.cue_preview = false;
         self.touched = false;
+        self.hotcues = [f64::NAN; HOTCUES];
         self.track.replace(track)
     }
 
@@ -108,6 +121,46 @@ impl Deck {
         }
     }
 
+    /// Hot cue pad: set it if empty, otherwise jump to it.
+    pub fn hot_cue(&mut self, i: usize) {
+        if self.track.is_none() || i >= HOTCUES {
+            return;
+        }
+        if self.hotcues[i].is_nan() {
+            self.hotcues[i] = self.pos;
+            return;
+        }
+        self.pos = self.hotcues[i];
+        self.scratch_target = self.pos;
+        self.cue_preview = false;
+        if !self.playing && self.hotcue_plays {
+            self.playing = true;
+        }
+    }
+
+    pub fn hot_cue_clear(&mut self, i: usize) {
+        if i < HOTCUES {
+            self.hotcues[i] = f64::NAN;
+        }
+    }
+
+    /// Restore a saved hot cue (seconds; negative = clear).
+    pub fn hot_cue_set(&mut self, i: usize, seconds: f64) {
+        if i < HOTCUES {
+            self.hotcues[i] = if seconds < 0.0 { f64::NAN } else { seconds * self.src_rate() };
+        }
+    }
+
+    /// Restore a saved main cue point.
+    pub fn set_cue(&mut self, seconds: f64) {
+        if self.track.is_some() {
+            self.cue = seconds.max(0.0) * self.src_rate();
+            if !self.playing {
+                self.pos = self.cue;
+            }
+        }
+    }
+
     pub fn seek(&mut self, seconds: f64) {
         if let Some(t) = &self.track {
             self.pos = (seconds * t.sample_rate as f64).clamp(0.0, t.frames as f64);
@@ -147,7 +200,8 @@ impl Deck {
             start_speed + (v - start_speed) * 0.6
         } else {
             let target = if self.playing { self.rate + self.nudge } else { 0.0 };
-            start_speed + (target - start_speed) * (1.0 - (-dt / MOTOR_TAU).exp())
+            let tau = if target.abs() >= start_speed.abs() { self.start_tau } else { self.stop_tau };
+            start_speed + (target - start_speed) * (1.0 - (-dt / tau.max(1e-4)).exp())
         };
 
         let ratio = src_rate / out_rate;
@@ -249,5 +303,38 @@ mod tests {
         run(&mut d, 0.5);
         d.cue_press(); // playing: back to cue and stop
         assert!(!d.playing && (d.pos / 44100.0 - 3.0).abs() < 1e-6);
+    }
+}
+
+#[cfg(test)]
+mod hotcue_tests {
+    use super::*;
+    use crate::analysis::Analysis;
+
+    #[test]
+    fn hot_cues_set_jump_restore_and_reset_on_load() {
+        let t = Arc::new(Track {
+            samples: vec![0; 44100 * 20 * 2],
+            sample_rate: 44100,
+            frames: 44100 * 20,
+            title: String::new(),
+            artist: String::new(),
+            analysis: Analysis::default(),
+        });
+        let mut d = Deck::default();
+        d.load(t.clone());
+        d.seek(4.0);
+        d.hot_cue(0); // empty -> set
+        assert!((d.hotcues[0] / 44100.0 - 4.0).abs() < 1e-9);
+        assert!(!d.playing);
+        d.seek(10.0);
+        d.hot_cue(0); // set -> jump (and play, Serato-style default)
+        assert!((d.pos / 44100.0 - 4.0).abs() < 1e-9 && d.playing);
+        d.hot_cue_set(3, 7.5);
+        assert!((d.hotcues[3] / 44100.0 - 7.5).abs() < 1e-9);
+        d.hot_cue_set(3, -1.0);
+        assert!(d.hotcues[3].is_nan());
+        d.load(t);
+        assert!(d.hotcues.iter().all(|h| h.is_nan()), "new track starts without hot cues");
     }
 }
