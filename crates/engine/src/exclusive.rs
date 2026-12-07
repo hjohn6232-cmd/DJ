@@ -1,4 +1,4 @@
-﻿//! WASAPI exclusive-mode output: the engine owns the sound card directly,
+//! WASAPI exclusive-mode output: the engine owns the sound card directly,
 //! bypassing the Windows mixer for the lowest latency.
 //!
 //! Runs on the engine's audio thread, event driven. On any setup error the

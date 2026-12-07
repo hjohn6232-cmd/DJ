@@ -391,8 +391,8 @@ fn open_folder(path: Option<PathBuf>, app: tauri::AppHandle) -> Result<(), Strin
     let mut cmd = std::process::Command::new("explorer");
     match path {
         Some(p) if p.is_file() => cmd.arg(format!("/select,{}", p.display())),
-        Some(p) => cmd.arg(p),
-        None => cmd.arg(recordings_dir(&app)?),
+        Some(p) if p.is_dir() => cmd.arg(p),
+        _ => cmd.arg(recordings_dir(&app)?),
     };
     cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
 }
@@ -411,15 +411,22 @@ fn midi_open(names: Vec<String>, app: tauri::AppHandle, state: State<AppState>) 
     let mut conns = state.midi.lock().unwrap();
     conns.clear();
     let mut opened = Vec::new();
+    let mut errors = Vec::new();
     for name in names {
-        let mut input = midir::MidiInput::new("OpenDeck").map_err(|e| e.to_string())?;
+        // One busy or broken port must not stop the others from opening.
+        let mut input = match midir::MidiInput::new("OpenDeck") {
+            Ok(i) => i,
+            Err(e) => {
+                errors.push(e.to_string());
+                continue;
+            }
+        };
         input.ignore(midir::Ignore::All);
         let Some(port) = input.ports().into_iter().find(|p| input.port_name(p).ok().as_deref() == Some(name.as_str())) else {
             continue;
         };
         let app2 = app.clone();
-        let conn = input
-            .connect(
+        let conn = match input.connect(
                 &port,
                 "opendeck-in",
                 move |_t, msg, _| {
@@ -428,12 +435,20 @@ fn midi_open(names: Vec<String>, app: tauri::AppHandle, state: State<AppState>) 
                     }
                 },
                 (),
-            )
-            .map_err(|e| format!("{name}: {e}"))?;
+            ) {
+            Ok(c) => c,
+            Err(e) => {
+                errors.push(format!("{name}: {e}"));
+                continue;
+            }
+        };
         conns.push(conn);
         opened.push(name);
     }
     open_outputs(&opened, &state);
+    if opened.is_empty() && !errors.is_empty() {
+        return Err(errors.join("; "));
+    }
     Ok(opened)
 }
 

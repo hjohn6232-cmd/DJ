@@ -1,4 +1,4 @@
-﻿//! OpenDeck audio engine.
+//! OpenDeck audio engine.
 //! Licensed under GPL-3.0-or-later.
 
 mod analysis;

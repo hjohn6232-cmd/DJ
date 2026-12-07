@@ -83,6 +83,11 @@ export function ctl(msg: Ctl) {
   invoke("control", { msg }).catch((e) => console.error("control", msg, e));
 }
 
+/** Update what gets replayed after an audio restart, without sending it now. */
+export function remember(msg: Ctl) {
+  if (STICKY.has(msg.t)) sticky.set(`${msg.t}:${msg.deck ?? ""}:${msg.band ?? ""}:${msg.pad ?? ""}:${msg.stem ?? ""}`, msg);
+}
+
 export async function resendSticky() {
   for (const msg of sticky.values()) await invoke("control", { msg });
 }

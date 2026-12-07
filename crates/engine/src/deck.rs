@@ -1,4 +1,4 @@
-﻿//! One deck: transport, cue logic, loops, slip, key lock and vinyl-style scratching.
+//! One deck: transport, cue logic, loops, slip, key lock and vinyl-style scratching.
 
 use std::sync::Arc;
 
@@ -242,6 +242,15 @@ impl Deck {
             self.playing = true;
             self.cue_preview = true;
         }
+        self.scratch_target = self.pos;
+    }
+
+    /// Move the playhead by `delta` frames (sync phase correction), keeping the scratch
+    /// target and the slip timeline in step.
+    pub fn shift_pos(&mut self, delta: f64) {
+        self.pos += delta;
+        self.scratch_target += delta;
+        self.slip_pos += delta;
     }
 
     pub fn cue_release(&mut self) {
@@ -250,6 +259,7 @@ impl Deck {
             self.playing = false;
             self.pos = self.cue;
             self.speed = 0.0;
+            self.scratch_target = self.pos;
         }
     }
 
@@ -437,7 +447,9 @@ impl Deck {
             self.loop_active = false;
             self.auto_loop(beats);
         } else if let Some(prev) = self.roll.take() {
-            self.loop_exit();
+            // End the slip even if the roll loop was already left (e.g. a hot cue jumped out).
+            self.loop_active = false;
+            self.end_slip();
             self.slip = prev;
         }
     }
@@ -533,22 +545,34 @@ impl Deck {
             self.stretching = stretch;
         }
 
-        // Stems: glide the levels so mutes don't click.
+        // Stems: glide the levels so mutes don't click. Each block moves 30 % of the way,
+        // ramped sample by sample inside the block.
         let stems = track.stems.get();
+        let g0 = self.stem_gain;
         for (g, t) in self.stem_gain.iter_mut().zip(self.stem_target) {
             *g += (t - *g) * 0.3;
             if (t - *g).abs() < 1e-3 {
                 *g = t;
             }
         }
-        let mix = stems
-            .filter(|_| self.stem_gain.iter().any(|g| *g != 1.0))
-            .map(|s| StemMix { track: &track, stems: s, gains: self.stem_gain });
+        let g1 = self.stem_gain;
+        let ramping = g0 != g1;
+        let mut mix = stems
+            .filter(|_| g0.iter().chain(&g1).any(|g| *g != 1.0))
+            .map(|s| StemMix { track: &track, stems: s, gains: g0 });
 
         let inv_n = 1.0 / n.max(1) as f64;
         let loop_on = self.loop_active && self.loop_valid();
         for (i, f) in out.chunks_exact_mut(2).enumerate() {
             let s = start_speed + (end_speed - start_speed) * (i as f64 * inv_n);
+            if ramping {
+                if let Some(m) = &mut mix {
+                    let k = ((i + 1) as f64 * inv_n) as f32;
+                    for j in 0..4 {
+                        m.gains[j] = g0[j] + (g1[j] - g0[j]) * k;
+                    }
+                }
+            }
             let (l, r) = if stretch {
                 let pitch = if self.keylock { shift } else { s * shift };
                 match &mix {

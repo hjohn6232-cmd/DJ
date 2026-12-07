@@ -1,4 +1,4 @@
-﻿//! Import from other DJ apps: rekordbox collection XML and Serato crates.
+//! Import from other DJ apps: rekordbox collection XML and Serato crates.
 //! Only paths that exist on this PC are returned; the rest are counted.
 
 use std::{collections::HashMap, path::{Path, PathBuf}};
@@ -52,7 +52,9 @@ fn location_to_path(loc: &str) -> String {
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+            // Work on bytes: a stray '%' before a multi-byte character must not split it.
+            let hex = std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok());
+            if let Some(v) = hex {
                 out.push(v);
                 i += 3;
                 continue;
@@ -239,6 +241,12 @@ pub fn serato(dir: &Path) -> Result<Import, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stray_percent_before_non_ascii_does_not_panic() {
+        assert_eq!(location_to_path("file://localhost/C:/M/100%ü.mp3"), r"C:\M\100%ü.mp3");
+        assert_eq!(location_to_path("file://localhost/C:/M/a%20b%"), r"C:\M\a b%");
+    }
 
     #[test]
     fn decodes_locations() {

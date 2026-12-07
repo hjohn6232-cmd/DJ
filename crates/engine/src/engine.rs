@@ -1,4 +1,4 @@
-﻿//! Real-time engine: owns the audio device and runs the mix in the audio callback.
+//! Real-time engine: owns the audio device and runs the mix in the audio callback.
 //!
 //! Other threads talk to it only through a lock-free command queue and read
 //! its state from atomics, so the audio thread never blocks or allocates.
@@ -56,7 +56,7 @@ pub enum Ctl {
     Nudge { deck: usize, v: f64 },
     Sync { deck: usize, on: bool },
     Touch { deck: usize, on: bool },
-    /// Platter movement in seconds of audio (1 revolution = 1.8 s at 33â…“ rpm).
+    /// Platter movement in seconds of audio (1 revolution = 1.8 s at 33⅓ rpm).
     Scratch { deck: usize, sec: f64 },
     Gain { deck: usize, v: f32 },
     Eq { deck: usize, band: u8, v: f32 },
@@ -316,13 +316,15 @@ impl Mix {
     fn handle_commands(&mut self) {
         while let Ok(cmd) = self.commands.pop() {
             match cmd {
+                // Out-of-range indices are ignored: a panic here would kill the audio stream.
                 Command::Load(d, t) => {
-                    let old = self.decks[d].load(t);
-                    self.decks[d].sync = false;
+                    let Some(deck) = self.decks.get_mut(d) else { continue };
+                    let old = deck.load(t);
+                    deck.sync = false;
                     self.retire(old);
                 }
                 Command::PadLoad(p, t) => {
-                    let pad = &mut self.pads[p];
+                    let Some(pad) = self.pads.get_mut(p) else { continue };
                     pad.playing = false;
                     let old = std::mem::replace(&mut pad.sound, t);
                     self.retire(old);
@@ -372,7 +374,9 @@ impl Mix {
                 let p = &self.pads[pad];
                 // Gate pads and stopping a running loop act at once; the rest wait for the beat.
                 let wait = self.pad_quant > 0 && self.leader().is_some() && p.mode != PadMode::Gate && !(p.mode == PadMode::Loop && p.playing);
-                if wait {
+                if self.pads_pending & (1 << pad) != 0 {
+                    self.pads_pending &= !(1 << pad); // pressed again while waiting: cancel
+                } else if wait {
                     self.pads_pending |= 1 << pad;
                 } else {
                     self.pads[pad].trigger();
@@ -385,7 +389,10 @@ impl Mix {
                 self.pads[pad].stop();
             }
             Ctl::PadsVolume { v } => self.pads_volume.target = v.clamp(0.0, 2.0),
-            Ctl::PadStopAll => self.pads.iter_mut().for_each(Pad::stop),
+            Ctl::PadStopAll => {
+                self.pads_pending = 0; // waiting pads are cancelled too
+                self.pads.iter_mut().for_each(Pad::stop);
+            }
             Ctl::HotCue { deck, idx } if deck_ok(deck) => self.decks[deck].hot_cue(idx),
             Ctl::HotCueClear { deck, idx } if deck_ok(deck) => self.decks[deck].hot_cue_clear(idx),
             Ctl::HotCueSet { deck, idx, sec } if deck_ok(deck) => self.decks[deck].hot_cue_set(idx, sec),
@@ -426,7 +433,16 @@ impl Mix {
                     self.fire_pending();
                 }
             }
-            Ctl::Limiter { on } => self.limiter = on,
+            Ctl::Limiter { on } => {
+                if on && !self.limiter {
+                    // Start with no leftover gain reduction. (The delay line keeps running
+                    // while the limiter is off, so switching it never glitches.)
+                    self.lim_env = 1.0;
+                    self.lim_hold = 1.0;
+                    self.lim_timer = 0;
+                }
+                self.limiter = on;
+            }
             _ => {}
         }
     }
@@ -438,11 +454,16 @@ impl Mix {
     }
 
     fn fire_pending(&mut self) {
+        self.fire_pending_at(0);
+    }
+
+    /// Fire waiting pads, starting `offset` frames into the block being rendered.
+    fn fire_pending_at(&mut self, offset: usize) {
         let mut bits = std::mem::take(&mut self.pads_pending);
         while bits != 0 {
             let p = bits.trailing_zeros() as usize;
             bits &= bits - 1;
-            self.pads[p].trigger();
+            self.pads[p].trigger_after(offset);
         }
     }
 
@@ -473,7 +494,7 @@ impl Mix {
             diff += 1.0;
         }
         let p = self.decks[d].period();
-        self.decks[d].pos += diff * p;
+        self.decks[d].shift_pos(diff * p);
     }
 
     fn follow_tempo(&mut self, d: usize) {
@@ -527,13 +548,21 @@ impl Mix {
                 (Some(l), Some(b0)) => {
                     let unit = if self.pad_quant == 2 { 4.0 } else { 1.0 };
                     let b1 = self.decks[l].beat_now();
-                    // Crossed a beat (or bar) line during this block, or the deck jumped.
-                    (b1 / unit).floor() != (b0 / unit).floor() || (b1 - b0).abs() > 2.0
+                    if (b1 - b0).abs() > 2.0 {
+                        Some(0) // the deck jumped: fire now
+                    } else if (b1 / unit).floor() != (b0 / unit).floor() {
+                        // Crossed a beat (or bar) line in this block: start the pad exactly there.
+                        let line = (b1.max(b0) / unit).floor() * unit;
+                        let frac = if (b1 - b0).abs() > 1e-9 { ((line - b0) / (b1 - b0)).clamp(0.0, 1.0) } else { 0.0 };
+                        Some(((frac * n as f64) as usize).min(n.saturating_sub(1)))
+                    } else {
+                        None
+                    }
                 }
-                _ => true, // nothing playing any more: don't keep pads waiting
+                _ => Some(0), // nothing playing any more: don't keep pads waiting
             };
-            if fire {
-                self.fire_pending();
+            if let Some(offset) = fire {
+                self.fire_pending_at(offset);
             }
         }
         let pb = &mut self.pad_buf[..n * 2];
@@ -557,11 +586,12 @@ impl Mix {
                 let b = self.deck_buf[1][i * 2 + c];
                 m[c] = (a * fa + b * fb + self.pad_buf[i * 2 + c] * pv) * mv;
             }
-            if self.limiter {
+            {
                 // Look-ahead peak limiter: the gain starts falling before a peak arrives.
-                let pk = m[0].abs().max(m[1].abs());
+                // The delay line always runs (constant ~1.3 ms latency); off = unity gain.
+                let pk = if self.limiter { m[0].abs().max(m[1].abs()) } else { 0.0 };
                 let want = if pk > LIM_CEIL { LIM_CEIL / pk } else { 1.0 };
-                // Attack settles within the look-ahead (0.08/frame â‰ˆ 99% after 64 frames); release ~100 ms.
+                // Attack settles within the look-ahead (0.08/frame ≈ 99% after 64 frames); release ~100 ms.
                 if want <= self.lim_hold {
                     self.lim_hold = want;
                     self.lim_timer = LIM_LOOKAHEAD;
@@ -577,8 +607,9 @@ impl Mix {
                 self.lim_delay[k] = m[0];
                 self.lim_delay[k + 1] = m[1];
                 self.lim_idx = (self.lim_idx + 1) % LIM_LOOKAHEAD;
-                m = [delayed[0] * self.lim_env, delayed[1] * self.lim_env];
-                self.shared.limit.raise(1.0 - self.lim_env);
+                let g = if self.limiter { self.lim_env } else { 1.0 };
+                m = [delayed[0] * g, delayed[1] * g];
+                self.shared.limit.raise(1.0 - g);
             }
             for c in 0..2 {
                 let a = self.deck_buf[0][i * 2 + c];
@@ -900,7 +931,7 @@ fn open_stream(
     // Ask for a small buffer (~5 ms) when the device allows it.
     let want = (sr / 200).max(64);
     let buffer_frames = match device.default_output_config().ok().map(|c| *c.buffer_size()) {
-        Some(cpal::SupportedBufferSize::Range { min, max }) => {
+        Some(cpal::SupportedBufferSize::Range { min, max }) if min <= max && max > 0 => {
             let b = want.clamp(min, max);
             config.buffer_size = cpal::BufferSize::Fixed(b);
             b
@@ -1120,6 +1151,51 @@ mod perf_tests {
         let at = m.decks[0].beat_now().rem_euclid(1.0);
         // Fired within one 64-frame block after the beat line.
         assert!(at < 64.0 / (fs as f64 * 60.0 / 124.0) + 1e-6, "fired at beat phase {at}");
+    }
+
+    #[test]
+    fn quantized_pad_starts_on_the_beat_line_inside_the_block() {
+        let fs = 44100.0;
+        let (mut m, _r) = offline_mix(fs);
+        m.decks[0].load(noise_track(10)); // 124 BPM
+        m.decks[0].toggle_play();
+        m.pads[0].sound = Some(noise_track(1));
+        m.control(Ctl::PadQuant { mode: 1 });
+        let n = 128; // one render block
+        let mut out = vec![0f32; n * 2];
+        while m.decks[0].beat_now().rem_euclid(1.0) < 0.2 || m.decks[0].speed < 0.999 {
+            m.process(&mut out, 2);
+        }
+        m.control(Ctl::PadTrigger { pad: 0 });
+        while !m.pads[0].playing {
+            m.process(&mut out, 2);
+        }
+        // Frames between the beat line and the end of the block that crossed it.
+        let beat_frames = fs as f64 * 60.0 / 124.0;
+        let after = m.decks[0].beat_now().rem_euclid(1.0) * beat_frames;
+        let expect = n as f64 - after;
+        let first = m.pad_buf[..n * 2].iter().position(|v| *v != 0.0).unwrap() / 2;
+        assert!((first as f64 - expect).abs() <= 2.0, "pad started at frame {first}, beat line at {expect:.1}");
+    }
+
+    #[test]
+    fn stop_all_cancels_pads_waiting_for_the_beat() {
+        let (mut m, _r) = offline_mix(44100.0);
+        m.decks[0].load(noise_track(10));
+        m.decks[0].toggle_play();
+        m.pads[0].sound = Some(noise_track(1));
+        m.control(Ctl::PadQuant { mode: 2 });
+        let mut out = vec![0f32; 256 * 2];
+        for _ in 0..20 {
+            m.process(&mut out, 2);
+        }
+        m.control(Ctl::PadTrigger { pad: 0 });
+        m.control(Ctl::PadStopAll);
+        for _ in 0..800 {
+            m.process(&mut out, 2); // > 2 bars
+            assert!(!m.pads[0].playing, "cancelled pad fired");
+        }
+        assert_eq!(m.pads_pending, 0);
     }
 
     #[test]

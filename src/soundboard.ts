@@ -97,6 +97,8 @@ export class Soundboard {
         await padLoad(i, c.path);
       } catch {
         // File moved or deleted: keep the slot, mark it missing (not saved, so it recovers if the file returns).
+        // Clear the engine slot so the previous preset's sound can't play from it.
+        await padLoad(i, null).catch(() => {});
         this.render(i, true);
         continue;
       }

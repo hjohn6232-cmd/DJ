@@ -1,7 +1,7 @@
-﻿//! Key lock / key shift: WSOLA time-stretch.
+//! Key lock / key shift: WSOLA time-stretch.
 //!
 //! Grains of the source are read at the wanted pitch and overlap-added with a
-//! Hann window. Each grain's start is nudged (within Â±SEARCH frames) to where
+//! Hann window. Each grain's start is nudged (within ±SEARCH frames) to where
 //! it best continues the previous grain, which avoids most phasing artefacts.
 //! Cheap enough for low-end laptops: about 2 interpolated reads per output
 //! sample plus a small decimated correlation search per grain.
@@ -46,7 +46,7 @@ impl Stretcher {
     }
 
     /// Next output frame. `pos` is the deck playhead in source frames and
-    /// `step` the source frames read per output frame (pitch Ã— rate ratio).
+    /// `step` the source frames read per output frame (pitch × rate ratio).
     #[inline]
     pub fn next<S: Frames>(&mut self, track: &S, pos: f64, step: f64) -> (f32, f32) {
         if self.out_idx >= HOP {

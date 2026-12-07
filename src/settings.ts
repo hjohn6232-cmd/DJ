@@ -227,8 +227,10 @@ export function initSettingsDialog() {
   const tabs = document.getElementById("set-tabs")!;
   const body = document.getElementById("set-body")!;
   let active = 0;
+  let renderGen = 0;
 
   const render = async () => {
+    const gen = ++renderGen;
     tabs.replaceChildren(
       ...SECTIONS.map((s, i) => {
         const b = el("button", i === active ? "on" : "", s.title);
@@ -242,6 +244,7 @@ export function initSettingsDialog() {
     const sec = SECTIONS[active];
     const rows: HTMLElement[] = await Promise.all(sec.fields.map(fieldRow));
     if (sec.custom) rows.push(await sec.custom());
+    if (gen !== renderGen) return; // a newer tab click won
     body.replaceChildren(...rows);
   };
 
@@ -251,11 +254,11 @@ export function initSettingsDialog() {
   });
   document.getElementById("set-close")!.addEventListener("click", () => dlg.close());
   document.getElementById("set-reset")!.addEventListener("click", () => {
-    const device = settings.device;
-    for (const k of Object.keys(DEFAULTS) as (keyof Settings)[]) {
-      if (k !== "device") setSetting(k, DEFAULTS[k] as never);
-    }
-    settings.device = device;
+    // Change everything first, save once, then tell listeners (so audio restarts at most once).
+    const changed = (Object.keys(DEFAULTS) as (keyof Settings)[]).filter((k) => k !== "device" && settings[k] !== DEFAULTS[k]);
+    for (const k of changed) (settings as unknown as Record<string, unknown>)[k] = DEFAULTS[k];
+    saveSettings();
+    changed.forEach((k) => listeners.forEach((fn) => fn(k)));
     render();
   });
 }
@@ -278,6 +281,8 @@ async function fieldRow(f: Field): Promise<HTMLElement> {
     const s = el("select");
     const opts = typeof f.options === "function" ? await f.options() : f.options ?? [];
     for (const [v, l] of opts) s.add(new Option(l, v));
+    // A saved device that is unplugged right now: show it rather than pretending it's the default.
+    if (f.key === "device" && cur && !opts.some(([v]) => v === cur)) s.add(new Option(`${cur} (not connected)`, String(cur)));
     s.value = cur === null ? "" : String(cur);
     s.addEventListener("change", () => {
       const v = s.value;

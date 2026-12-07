@@ -219,10 +219,18 @@ export class History {
     return new Set(this.current.plays.map((p) => p.path));
   }
 
-  static text(s: SetLog): string {
-    const head = `OpenDeck set, ${new Date(s.start).toLocaleString()}`;
-    const lines = s.plays.map((p, i) => {
-      const m = Math.max(0, Math.round((p.at - s.start) / 1000));
+  /** Setlist as text. With `from`/`to` (ms): only that span (a recording), timed from `from`. */
+  static text(s: SetLog, from?: number, to?: number): string {
+    const start = from ?? s.start;
+    let plays = s.plays;
+    if (from !== undefined) {
+      // Keep the track that was already playing when the recording started.
+      const before = plays.filter((p) => p.at <= from).pop();
+      plays = plays.filter((p) => (p.at > from || p === before) && (to === undefined || p.at < to));
+    }
+    const head = `OpenDeck ${from !== undefined ? "mix" : "set"}, ${new Date(start).toLocaleString()}`;
+    const lines = plays.map((p, i) => {
+      const m = Math.max(0, Math.round((p.at - start) / 1000));
       const ts = `${Math.floor(m / 3600)}:${String(Math.floor(m / 60) % 60).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
       return `${String(i + 1).padStart(2, " ")}. ${ts}  ${p.artist ? `${p.artist} – ` : ""}${p.title}`;
     });
@@ -289,9 +297,11 @@ export class AutoMix {
     const beat = 60 / bpm;
     const lowB = this.mixer.getEq(to, 0);
     const lowA = this.mixer.getEq(from, 0);
+    const syncWas = b.snap.sync;
+    let done = false;
     try {
       // Incoming deck: tempo-locked, bass out, fader up, started on the next bar line.
-      if (!b.snap.sync) ctl({ t: "sync", deck: to, on: true });
+      if (!syncWas) ctl({ t: "sync", deck: to, on: true });
       this.mixer.midiSet("eq0", to, 0);
       this.mixer.setFaderIfDown(to);
       if (!b.snap.playing) {
@@ -299,7 +309,8 @@ export class AutoMix {
         const toBar = (4 - (((beats % 4) + 4) % 4)) * beat;
         await this.wait(toBar < 0.15 ? toBar + 4 * beat : toBar);
         if (this.cancelFlag) return;
-        ctl({ t: "play", deck: to });
+        // "play" toggles: only press it if the user hasn't started the deck meanwhile.
+        if (!b.snap.playing) ctl({ t: "play", deck: to });
       }
       // Blend: crossfader across, bass swap halfway.
       const x0 = Number(this.mixer.xfader.value);
@@ -320,10 +331,17 @@ export class AutoMix {
         this.onProgress(p);
         if (p >= 1) break;
       }
-      if (settings.autoMixStop) ctl({ t: "play", deck: from }); // pause the old track
+      if (settings.autoMixStop && a.snap.playing) ctl({ t: "play", deck: from }); // pause the old track
       this.mixer.midiSet("eq0", from, lowA);
       ctl({ t: "sync", deck: to, on: false }); // the new track leads now
+      done = true;
     } finally {
+      if (!done) {
+        // Cancelled: hand the mixer back the way the user had it.
+        this.mixer.midiSet("eq0", to, lowB);
+        this.mixer.midiSet("eq0", from, lowA);
+        if (!syncWas) ctl({ t: "sync", deck: to, on: false });
+      }
       this.running = false;
       this.onProgress(null);
     }

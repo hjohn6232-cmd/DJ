@@ -27,26 +27,35 @@ pub struct Pad {
     pub playing: bool,
     /// Short fade-out to stop without a click.
     release: f32,
+    /// Frames of silence before a quantized trigger starts (lands it on the beat).
+    delay: usize,
 }
 
 impl Default for Pad {
     fn default() -> Self {
-        Self { sound: None, mode: PadMode::OneShot, volume: Param::new(1.0), pos: 0.0, playing: false, release: 1.0 }
+        Self { sound: None, mode: PadMode::OneShot, volume: Param::new(1.0), pos: 0.0, playing: false, release: 1.0, delay: 0 }
     }
 }
 
 impl Pad {
     pub fn trigger(&mut self) {
+        self.trigger_after(0);
+    }
+
+    /// Trigger, but start `delay` output frames into the next render.
+    pub fn trigger_after(&mut self, delay: usize) {
         if self.sound.is_none() {
             return;
         }
-        if self.mode == PadMode::Loop && self.playing {
+        // A running loop stops on the next press; one that is fading out restarts.
+        if self.mode == PadMode::Loop && self.playing && self.release >= 1.0 {
             self.stop();
             return;
         }
         self.pos = 0.0;
         self.playing = true;
         self.release = 1.0;
+        self.delay = delay;
     }
 
     pub fn release(&mut self) {
@@ -69,7 +78,8 @@ impl Pad {
         }
         let step = s.sample_rate as f64 / out_rate;
         let end = s.frames as f64;
-        for f in out.chunks_exact_mut(2) {
+        let skip = std::mem::take(&mut self.delay).min(out.len() / 2);
+        for f in out[skip * 2..].chunks_exact_mut(2) {
             if self.pos >= end {
                 if self.mode == PadMode::Loop {
                     self.pos -= end;

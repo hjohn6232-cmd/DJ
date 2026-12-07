@@ -47,6 +47,8 @@ export class Deck {
   private range = settings.pitchRange;
   private draggingPitch = false;
   private loading = false;
+  /** Bumped on every load; stem splits started for an older load give up. */
+  private loadGen = 0;
   private taps: number[] = [];
   private heldRoll = new Set<number>();
 
@@ -72,7 +74,12 @@ export class Deck {
   /** Stem on/off (vocals, drums, bass, melody). */
   stemOn = [true, true, true, true];
   stemsReady = false;
-  private stemsBusy = false;
+  /** Load generation whose stems are being split right now (null = idle). */
+  private stemsBusy: number | null = null;
+
+  get isLoading() {
+    return this.loading;
+  }
 
   constructor(public readonly idx: number, public readonly root: HTMLElement, private wave: HTMLCanvasElement) {
     this.build();
@@ -218,17 +225,34 @@ export class Deck {
 
     // Transport.
     const tr = el("div", "transport");
-    this.btnCue.addEventListener("pointerdown", () => ctl({ t: "cuePress", deck: d }));
-    this.btnCue.addEventListener("pointerup", () => ctl({ t: "cueRelease", deck: d }));
-    this.btnCue.addEventListener("pointerleave", () => ctl({ t: "cueRelease", deck: d }));
+    // Release only what this button pressed, so hovering doesn't cancel a key or controller hold.
+    let cueHeld = false;
+    const cueUp = () => {
+      if (cueHeld) ctl({ t: "cueRelease", deck: d });
+      cueHeld = false;
+    };
+    this.btnCue.addEventListener("pointerdown", () => {
+      cueHeld = true;
+      ctl({ t: "cuePress", deck: d });
+    });
+    this.btnCue.addEventListener("pointerup", cueUp);
+    this.btnCue.addEventListener("pointerleave", cueUp);
     this.btnPlay.addEventListener("click", () => ctl({ t: "play", deck: d }));
     this.btnSync.addEventListener("click", () => ctl({ t: "sync", deck: d, on: !this.snap.sync }));
     const nudge = (label: string, sign: number) => {
       const b = el("button", "small", label);
       b.title = "Nudge (pitch bend)";
-      b.addEventListener("pointerdown", () => this.nudge(sign));
-      b.addEventListener("pointerup", () => this.nudge(0));
-      b.addEventListener("pointerleave", () => this.nudge(0));
+      let held = false;
+      const up = () => {
+        if (held) this.nudge(0);
+        held = false;
+      };
+      b.addEventListener("pointerdown", () => {
+        held = true;
+        this.nudge(sign);
+      });
+      b.addEventListener("pointerup", up);
+      b.addEventListener("pointerleave", up);
       return b;
     };
     const small = (label: string, title: string, fn: () => void) => {
@@ -339,11 +363,19 @@ export class Deck {
 
   async setStems(on: boolean[]) {
     if (!this.info) return;
+    const before = this.stemOn;
     this.stemOn = on;
     this.renderStems();
     if (!this.stemsReady && on.some((x) => !x)) {
       const ok = await this.prepareStems();
-      if (!ok) return;
+      if (!ok) {
+        // Couldn't split: show what is really playing.
+        if (this.stemOn === on) {
+          this.stemOn = before.every((x) => x) ? before : [true, true, true, true];
+          this.renderStems();
+        }
+        return;
+      }
     }
     this.sendStems();
   }
@@ -360,15 +392,20 @@ export class Deck {
   /** Split the loaded track into stems in the background. */
   async prepareStems(): Promise<boolean> {
     if (this.stemsReady) return true;
-    if (this.stemsBusy || !this.path) return false;
-    this.stemsBusy = true;
-    const path = this.path;
+    if (!this.path) return false;
+    const gen = this.loadGen;
+    if (this.stemsBusy === gen) {
+      // Already splitting this load: wait for that run.
+      while (this.stemsBusy === gen) await new Promise((r) => setTimeout(r, 200));
+      return this.stemsReady && this.loadGen === gen;
+    }
+    this.stemsBusy = gen;
     this.stemStatus.textContent = "splitting…";
     try {
       for (let tries = 0; ; tries++) {
         try {
           const ok = await prepareStems(this.idx);
-          if (this.path !== path) return false;
+          if (this.loadGen !== gen) return false;
           this.stemsReady = ok;
           this.stemStatus.textContent = "";
           if (ok) this.sendStems();
@@ -384,13 +421,13 @@ export class Deck {
       toast(`Stems: ${e}`);
       return false;
     } finally {
-      this.stemsBusy = false;
+      if (this.stemsBusy === gen) this.stemsBusy = null;
     }
   }
 
   /** Progress from the "stems" event, 0..1. */
   stemProgress(p: number) {
-    if (this.stemsBusy) this.stemStatus.textContent = p >= 1 ? "" : `splitting ${Math.round(p * 100)}%`;
+    if (this.stemsBusy === this.loadGen) this.stemStatus.textContent = p >= 1 ? "" : `splitting ${Math.round(p * 100)}%`;
   }
 
   // ---------- modes ----------
@@ -455,29 +492,31 @@ export class Deck {
 
   private async gridMenu(e: MouseEvent) {
     if (!this.info) return;
+    // Labels use the state now; actions read the live state when clicked.
     const s = this.snap;
+    const live = () => this.snap;
     const beat = this.beatSec;
     const items: MenuItem[] = [
-      { label: "Set beat 1 here", action: () => this.setGrid(s.bpm, s.pos) },
-      { label: "Move grid earlier (−10 ms)", action: () => this.setGrid(s.bpm, s.firstBeat - 0.01) },
-      { label: "Move grid later (+10 ms)", action: () => this.setGrid(s.bpm, s.firstBeat + 0.01) },
-      ...(beat ? [{ label: "Move grid by half a beat", action: () => this.setGrid(s.bpm, s.firstBeat + beat / 2) }] : []),
+      { label: "Set beat 1 here", action: () => this.setGrid(live().bpm, live().pos) },
+      { label: "Move grid earlier (−10 ms)", action: () => this.setGrid(live().bpm, live().firstBeat - 0.01) },
+      { label: "Move grid later (+10 ms)", action: () => this.setGrid(live().bpm, live().firstBeat + 0.01) },
+      ...(beat ? [{ label: "Move grid by half a beat", action: () => this.setGrid(live().bpm, live().firstBeat + beat / 2) }] : []),
       "-",
-      { label: `Double BPM (${(s.bpm * 2).toFixed(1)})`, action: () => this.setGrid(s.bpm * 2, s.firstBeat) },
-      { label: `Halve BPM (${(s.bpm / 2).toFixed(1)})`, action: () => this.setGrid(s.bpm / 2, s.firstBeat) },
+      { label: `Double BPM (${(s.bpm * 2).toFixed(1)})`, action: () => this.setGrid(live().bpm * 2, live().firstBeat) },
+      { label: `Halve BPM (${(s.bpm / 2).toFixed(1)})`, action: () => this.setGrid(live().bpm / 2, live().firstBeat) },
       {
         label: "Type the BPM…",
         action: async () => {
-          const v = Number((await promptText("Track BPM (at 0% pitch)", s.bpm.toFixed(2), "Set"))?.replace(",", "."));
-          if (v > 20 && v < 400) this.setGrid(v, s.firstBeat);
+          const v = Number((await promptText("Track BPM (at 0% pitch)", live().bpm.toFixed(2), "Set"))?.replace(",", "."));
+          if (v > 20 && v < 400) this.setGrid(v, live().firstBeat);
           else if (v) toast("BPM must be between 20 and 400");
         },
       },
       { label: "Tap tempo: click the BPM number in time", action: () => toast("Click the BPM number at the top of the deck 4+ times in time with the beat") },
       { label: "Reset to the detected grid", action: () => this.setGrid(this.info!.bpm, this.info!.first_beat) },
       "-",
-      { label: "Key +1 semitone", action: () => this.setKeyShift(s.keyShift + 1) },
-      { label: "Key −1 semitone", action: () => this.setKeyShift(s.keyShift - 1) },
+      { label: "Key +1 semitone", action: () => this.setKeyShift(live().keyShift + 1) },
+      { label: "Key −1 semitone", action: () => this.setKeyShift(live().keyShift - 1) },
       { label: "Match key to the other deck", action: () => this.matchKey() },
       ...(s.keyShift ? [{ label: "Reset key", action: () => this.setKeyShift(0) }] : []),
     ];
@@ -491,10 +530,14 @@ export class Deck {
     ctl({ t: "nudge", deck: this.idx, v: (sign * settings.nudge) / 100 });
   }
 
+  /** Change the pitch range. The tempo stays where it is: the fader moves instead. */
   setRange(r: number) {
+    const pct = (this.snap.rate - 1) * 100;
     this.range = r;
     this.rangeSel.value = String(r);
-    this.sendRate();
+    this.pitch.value = String(Math.max(-1, Math.min(1, pct / r)));
+    // Synced decks keep following the leader; only re-send when the old tempo doesn't fit the new range.
+    if (!this.snap.sync && Math.abs(pct) > r) this.sendRate();
   }
 
   /** Pitch fader position −1..1 (for MIDI). */
@@ -524,6 +567,7 @@ export class Deck {
     }
     if (this.loading) return false;
     this.loading = true;
+    this.loadGen++;
     this.titleEl.textContent = "Loading…";
     this.artistEl.textContent = path.split(/[\\/]/).pop() ?? "";
     try {

@@ -2,7 +2,7 @@
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
-import { AudioStatus, ctl, openFolder, poll, resendSticky, startAudio, startRecording, stopRecording, takeCrashLog, toast, writeText } from "./api";
+import { AudioStatus, ctl, openFolder, remember, poll, resendSticky, startAudio, startRecording, stopRecording, takeCrashLog, toast, writeText } from "./api";
 import { Deck } from "./deck";
 import { Library } from "./library";
 import { initMidi } from "./midi";
@@ -116,6 +116,19 @@ recBtn.addEventListener("click", async () => {
 let lastRecording: string | null = null;
 let recStart = 0;
 
+async function finishRecording() {
+  recording = false;
+  recBtn.classList.remove("on");
+  try {
+    const p = await stopRecording();
+    await saveSetlist(p);
+    lastRecording = p;
+    toast(`Recording saved before the audio restart: ${p.split(/[\\/]/).pop()}`, 6000);
+  } catch (e) {
+    toast(String(e));
+  }
+}
+
 /** Write "<mix>.cue" (track markers for players and uploads) and "<mix>.txt" next to a recording. */
 async function saveSetlist(wav: string) {
   const base = wav.replace(/\.wav$/i, "");
@@ -123,7 +136,7 @@ async function saveSetlist(wav: string) {
   if (!history.current.plays.length) return;
   try {
     await writeText(`${base}.cue`, history.cueSheet(recStart, Date.now(), name));
-    await writeText(`${base}.txt`, History.text(history.current));
+    await writeText(`${base}.txt`, History.text(history.current, recStart, Date.now()));
   } catch (e) {
     toast(`Could not save the setlist: ${e}`);
   }
@@ -141,7 +154,14 @@ async function bootAudio() {
     el.textContent = `${status.device} · ${status.sample_rate / 1000} kHz · ${status.channels} ch · ~${status.buffer_ms.toFixed(1)} ms buffer${status.exclusive ? " · exclusive" : ""}`;
     if (status.note) toast(`Exclusive mode unavailable, using normal mode: ${status.note}`, 6000);
     applyRouting();
+    // Replay the decks as they are now (a new track resets key shift; sync moves the rate).
+    const synced = decks.filter((d) => d.snap.sync).map((d) => d.idx);
+    decks.forEach((d) => {
+      remember({ t: "rate", deck: d.idx, v: d.snap.rate });
+      remember({ t: "keyShift", deck: d.idx, semis: d.snap.keyShift });
+    });
     await resendSticky();
+    synced.forEach((deck) => ctl({ t: "sync", deck, on: true }));
     // Reloaded tracks start fresh in the new engine: restore their saved cues and grid.
     decks.forEach((d) => d.path && d.info && library.trackLoaded(d.idx, d.path, d.info));
   } catch (e) {
@@ -163,7 +183,8 @@ function applySetting(k: keyof Settings) {
   switch (k) {
     case "device":
     case "exclusive":
-      bootAudio().then(() => pads.applyPreset());
+      // Restarting audio ends a recording: finish it properly first (with its setlist).
+      (recording ? finishRecording() : Promise.resolve()).then(() => bootAudio()).then(() => pads.applyPreset());
       break;
     case "routing":
       applyRouting();
@@ -277,7 +298,7 @@ async function loop() {
       if (s) {
         decks.forEach((d, i) => {
           d.update(s.decks[i]);
-          library.observe(i, s.decks[i]);
+          if (!d.isLoading) library.observe(i, s.decks[i]);
         });
         mixer.meters([s.decks[0].level, s.decks[1].level]);
         pads.update(s.pads, s.pads_pending);
