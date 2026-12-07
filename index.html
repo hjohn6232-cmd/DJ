@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="stylesheet" href="/src/styles.css" />
+    <title>OpenDeck</title>
+    <script type="module" src="/src/main.ts" defer></script>
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">Open<span>Deck</span></div>
+      <div class="status" id="audio-status">Starting audio…</div>
+      <div class="master-meter"><div class="meter h" id="vu-ml"></div><div class="meter h" id="vu-mr"></div></div>
+      <button class="ghost" id="btn-help" title="Keyboard shortcuts">?</button>
+      <button class="ghost" id="btn-settings" title="Audio settings">⚙</button>
+    </header>
+
+    <section class="waves">
+      <canvas class="wave" id="wave-0"></canvas>
+      <canvas class="wave" id="wave-1"></canvas>
+      <div class="playhead"></div>
+    </section>
+
+    <main class="console">
+      <section class="deck" id="deck-0" data-deck="0"></section>
+      <section class="mixer" id="mixer"></section>
+      <section class="deck" id="deck-1" data-deck="1"></section>
+    </main>
+
+    <section class="soundboard">
+      <div class="sb-head">
+        <span>Soundboard</span>
+        <small>Click or press <kbd>1</kbd>–<kbd>8</kbd>, <kbd>Shift</kbd>+<kbd>1</kbd>–<kbd>8</kbd> · right-click a pad to load or change it</small>
+        <div class="knob-slot" id="sb-vol"></div>
+        <button class="ghost small" id="sb-stop">Stop all</button>
+      </div>
+      <div class="pads" id="pads"></div>
+    </section>
+
+    <dialog id="settings">
+      <form method="dialog">
+        <h2>Audio</h2>
+        <label>Output device <select id="set-device"></select></label>
+        <label>Headphones (cue)
+          <select id="set-routing">
+            <option value="outputs34">Outputs 3/4 (DJ controller, e.g. DDJ-FLX2)</option>
+            <option value="split">Split: master left / cue right</option>
+            <option value="off">Off</option>
+          </select>
+        </label>
+        <p class="hint" id="set-info"></p>
+        <menu><button value="cancel" class="ghost">Close</button><button id="set-apply" value="apply">Apply</button></menu>
+      </form>
+    </dialog>
+
+    <dialog id="help">
+      <form method="dialog">
+        <h2>Keyboard</h2>
+        <table>
+          <tr><th></th><th>Deck A</th><th>Deck B</th></tr>
+          <tr><td>Cue (hold to preview)</td><td><kbd>Q</kbd></td><td><kbd>I</kbd></td></tr>
+          <tr><td>Play / pause</td><td><kbd>W</kbd></td><td><kbd>O</kbd></td></tr>
+          <tr><td>Sync</td><td><kbd>E</kbd></td><td><kbd>P</kbd></td></tr>
+          <tr><td>Nudge − / +</td><td><kbd>A</kbd> <kbd>S</kbd></td><td><kbd>K</kbd> <kbd>L</kbd></td></tr>
+          <tr><td>Headphone cue</td><td><kbd>Z</kbd></td><td><kbd>M</kbd></td></tr>
+          <tr><td>Crossfader left / centre / right</td><td colspan="2"><kbd>←</kbd> <kbd>↓</kbd> <kbd>→</kbd></td></tr>
+          <tr><td>Soundboard pads 1–8 / 9–16</td><td colspan="2"><kbd>1</kbd>–<kbd>8</kbd> / <kbd>Shift</kbd>+<kbd>1</kbd>–<kbd>8</kbd></td></tr>
+        </table>
+        <p class="hint">Drag the platter to scratch. Drop audio files onto a deck or a pad to load them. Double-click a knob to reset it.</p>
+        <menu><button class="ghost">Close</button></menu>
+      </form>
+    </dialog>
+  </body>
+</html>

@@ -1,0 +1,86 @@
+# OpenDeck — Plan (v3, Windows only)
+
+Free, open-source (GPL-3.0-or-later) DJ software for Windows laptops.
+Team: you + Claude.
+
+## 1. Decisions
+| Topic | Decision |
+|---|---|
+| Platform | **Windows desktop app only.** Web version dropped for now. |
+| Licence | Open source, GPL-3.0+ (lets us reuse Mixxx mappings and GPL audio libraries) |
+| Look | Our own design that feels familiar: 2 decks with waveforms on top, mixer in the middle, library below |
+| Minimum PC | 4 GB RAM, Intel Core i3 or better, integrated graphics |
+| First controller | **AlphaTheta DDJ-FLX2**: class-compliant USB-C, bus powered, built-in sound card (master + headphones) |
+| Priorities | Scratching, mixing, vinyl feel, soundboard |
+| Turntables | Vinyl feel: on-screen spinning platter, and the jog wheels behave like a record. **No DVS.** |
+| Soundboard | **User's own sounds only**, triggered from the keyboard and the FLX2 sampler pads |
+| Music source | Local files only |
+
+## 2. Tech stack
+- **Tauri 2**: Rust app with a lightweight web-view UI (uses the Edge WebView2 already on Windows). Installer is about 10 MB.
+- **Audio engine in Rust**, separate crate `opendeck-engine`:
+  - `cpal` with **WASAPI** (exclusive mode when available) for about 5–10 ms latency through the FLX2's own sound card. No driver needed.
+  - `symphonia` for decoding MP3 / FLAC / WAV / AAC / OGG
+  - lock-free queue (`rtrb`) between the UI/MIDI threads and the audio thread, with no allocation in the audio callback
+- **MIDI in Rust** (`midir`): controller input goes **straight to the engine**, not through the UI, so jog/scratch latency stays minimal.
+- **UI**: plain TypeScript + Canvas 2D (no React or other heavy framework), targeting low RAM. Waveforms are pre-rendered once per track.
+- Controller mappings: JSON plus small scripts, in a format close to Mixxx so FLX4/other mappings can be ported.
+
+```
+ FLX2 (USB MIDI) ──► midir thread ──┐
+                                    ├─► command queue ─► AUDIO THREAD (cpal/WASAPI) ─► FLX2 sound card
+ UI (TS, WebView2) ─► Tauri cmds ───┘                    decks · scratch · mixer · EQ · cue · soundboard
+        ▲                                                        │
+        └──────────── state @ 60 fps (position, levels, BPM) ◄───┘
+ Library/analysis: background threads (decode, waveform, BPM, key) + SQLite
+```
+
+## 3. Phases & ETA (you + Claude, about 20–25 h/week)
+
+### Phase 1 — Engine + playable app (≈ 4 weeks)
+- Project setup, Rust engine, WASAPI output, device and channel selection (master vs headphones)
+- 2 decks: load, play/pause, cue, pitch ±8/16/50%, high-quality variable-speed playback (needed for scratching)
+- Mixer: gain, 3-band EQ, filter, channel faders, crossfader with curve options, headphone cue/mix, VU meters
+- UI: spinning platter, scrolling and overview waveforms, BPM detection, sync
+- Mouse/keyboard scratching (drag the platter)
+- **Soundboard v1:** 16 pads, load your own sounds, keyboard triggers, per-pad volume, one-shot/loop/gate modes
+- **Done when:** you can beatmatch, mix, scratch with the mouse and fire soundboard pads
+
+### Phase 2 — DDJ-FLX2 + library (≈ 5 weeks)
+- FLX2 MIDI capture tool, then a full mapping: jogs (touch = scratch, edge = nudge), transport, mixer, pads (hot cue / beat loop / **sampler → soundboard**), FX buttons, LEDs
+- Scratch tuning: jog sensitivity, spin-back, brake, slip mode
+- Library: folders, playlists/crates, search, BPM/key columns, key detection, analysis cache (SQLite)
+- Hot cues (8), loops, beat jump, key-lock
+- MIDI-learn for other controllers
+- **Done when:** a full set on the FLX2 works without touching the laptop
+
+### Phase 3 — FX, polish, release (≈ 4 weeks)
+- FX (echo, reverb, filter, flanger, bitcrush), soundboard banks
+- Mix recording (WAV/MP3)
+- rekordbox XML / Serato crate import (read-only)
+- Performance pass on a 4 GB / i3 machine, crash recovery, .msi installer, docs, v1.0
+
+**Total: about 13 weeks to v1.0.** First playable build after about 4 weeks; FLX2 working after about 9.
+
+## 4. Risks
+1. **FLX2 MIDI details** (jog resolution, Smart Fader/Smart CFX) must be captured from your real controller in Phase 2.
+2. **WASAPI exclusive mode** locks the sound card for other apps while OpenDeck runs. Shared mode is available as a fallback (higher latency).
+3. **WebView2 memory** is about 100–150 MB. That's acceptable on 4 GB but has to be watched.
+
+## 5. Dev setup
+- Node.js v24 ✅ · Git ✅ · Rust 1.100 (MSVC) ✅
+- Visual Studio 2022 Build Tools (C++) ✅
+
+## 6. Progress log
+### 2026-12-07: Phase 1, first playable build
+Done:
+- Rust engine (`crates/engine`): decode (MP3/FLAC/WAV/AAC/OGG) to memory as 16-bit, 3-band waveform, BPM + beat-phase detection, 2 decks with Hermite interpolation, vinyl-style scratch (platter follows the hand), CDJ-style cue, sync (tempo + phase, half/double aware), nudge
+- Mixer: trim, 3-band isolator EQ (kill to +6 dB), bipolar LP/HP filter, faders, crossfader (smooth / dipless / scratch curves + reverse), headphone cue with cue/mix blend, routed to outputs 3/4 or split mode, master soft-clip, meters
+- Soundboard: 16 pads, your own sounds, one-shot/loop/gate, per-pad volume, saved between sessions
+- UI: two scrolling 3-band waveforms with beat grid, overviews (click to seek), spinning platters (drag to scratch), pitch ±8/16/50 %, keyboard shortcuts, drag-and-drop loading, audio settings
+- Tests: BPM detection (90–174 BPM, fractional), playback rate, scratching, cue logic
+
+Known limits / next up:
+- Audio currently uses WASAPI **shared** mode through cpal (≈10 ms buffer plus Windows mixer latency). An exclusive-mode backend for lower latency is planned for Phase 2, alongside the FLX2.
+- No library browser yet (load via LOAD button / drag-and-drop) → Phase 2
+- Hot cues, loops, key-lock → Phase 2
