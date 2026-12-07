@@ -8,5 +8,7 @@ description = "OpenDeck real-time DJ audio engine"
 [dependencies]
 cpal = "0.15"
 rtrb = "0.3"
+rustfft = "6"
+hound = "3"
 serde = { version = "1", features = ["derive"] }
 symphonia = { version = "0.5", default-features = false, features = ["mp3", "flac", "wav", "pcm", "aac", "isomp4", "ogg", "vorbis", "adpcm"] }

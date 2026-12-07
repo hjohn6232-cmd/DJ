@@ -1,14 +1,15 @@
 // OpenDeck UI entry point.
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { AudioStatus, ctl, poll, resendSticky, startAudio, toast } from "./api";
+import { AudioStatus, ctl, openFolder, poll, resendSticky, startAudio, startRecording, stopRecording, takeCrashLog, toast } from "./api";
 import { Deck } from "./deck";
 import { Library } from "./library";
+import { initMidi } from "./midi";
 import { Mixer } from "./mixer";
 import { initSettingsDialog, loadSettings, onSettingChange, settings, Settings } from "./settings";
 import { Soundboard } from "./soundboard";
-import { flushStores } from "./store";
-import { confirmBox, knob } from "./widgets";
+import { flushStores, readStore, writeStore } from "./store";
+import { confirmBox, fmtTime, knob } from "./widgets";
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 
@@ -18,6 +19,14 @@ const decks = [0, 1].map((i) => new Deck(i, $(`deck-${i}`), $<HTMLCanvasElement>
 const mixer = new Mixer($("mixer"));
 const pads = new Soundboard($("pads"));
 const library = new Library($("library"));
+decks[0].other = decks[1];
+decks[1].other = decks[0];
+decks.forEach((d) => {
+  d.setQuantize(settings.quantizeDefault);
+  d.setKeylock(settings.keylockDefault);
+  d.setSlip(settings.slipDefault);
+  d.setMode(settings.padModeDefault);
+});
 $("sb-vol").append(knob({ label: "VOL", value: 1, max: 1.5, reset: 1, small: true, onChange: (v) => ctl({ t: "padsVolume", v }) }).el);
 $("sb-stop").addEventListener("click", () => pads.stopAll());
 $("btn-help").addEventListener("click", () => $<HTMLDialogElement>("help").showModal());
@@ -35,7 +44,43 @@ library.onLoad = (deck, path) => {
   }
   decks[deck].load(path);
 };
-decks.forEach((d) => (d.onLoaded = (path, info) => library.trackLoaded(d.idx, path, info)));
+decks.forEach(
+  (d) =>
+    (d.onLoaded = (path, info) => {
+      library.trackLoaded(d.idx, path, info);
+      if (settings.autoGain && info.gain_db !== undefined) mixer.setTrimDb(d.idx, info.gain_db);
+      saveSession();
+    }),
+);
+
+// ---------- recording ----------
+const recBtn = $<HTMLButtonElement>("btn-rec");
+const recTime = $("rec-time");
+let recording = false;
+recBtn.addEventListener("click", async () => {
+  recBtn.blur();
+  try {
+    if (!recording) {
+      const n = new Date();
+      const p2 = (v: number) => String(v).padStart(2, "0");
+      const name = `OpenDeck mix ${n.getFullYear()}-${p2(n.getMonth() + 1)}-${p2(n.getDate())} ${p2(n.getHours())}-${p2(n.getMinutes())}`;
+      await startRecording(name);
+      recording = true;
+      toast("Recording the master output");
+    } else {
+      recording = false;
+      const path = await stopRecording();
+      toast(`Saved ${path.split(/[\/]/).pop()}. Click REC FOLDER to open it.`, 5000);
+      lastRecording = path;
+    }
+  } catch (e) {
+    recording = false;
+    toast(String(e));
+  }
+  recBtn.classList.toggle("on", recording);
+});
+let lastRecording: string | null = null;
+$("btn-recdir").addEventListener("click", () => openFolder(lastRecording).catch((e) => toast(String(e))));
 
 // ---------- audio device ----------
 let status: AudioStatus | null = null;
@@ -48,6 +93,8 @@ async function bootAudio() {
     el.textContent = `${status.device} · ${status.sample_rate / 1000} kHz · ${status.channels} ch · ~${status.buffer_ms.toFixed(1)} ms buffer`;
     applyRouting();
     await resendSticky();
+    // Reloaded tracks start fresh in the new engine: restore their saved cues and grid.
+    decks.forEach((d) => d.path && d.info && library.trackLoaded(d.idx, d.path, d.info));
   } catch (e) {
     status = null;
     el.classList.add("err");
@@ -124,11 +171,46 @@ const win = getCurrentWindow();
 $("win-min").addEventListener("click", () => win.minimize());
 $("win-close").addEventListener("click", async () => {
   if (decks.some((d) => d.snap.playing) && !(await confirmBox("A deck is still playing. Quit OpenDeck?", "Quit"))) return;
+  if (recording) {
+    try {
+      const p = await stopRecording();
+      toast(`Recording saved: ${p}`);
+    } catch {}
+  }
+  saveSession(true);
   await flushStores();
   await win.destroy();
 });
 
+// ---------- session & crash recovery ----------
+interface Session {
+  clean: boolean;
+  decks: ({ path: string; pos: number } | null)[];
+}
+function saveSession(clean = false) {
+  const s: Session = { clean, decks: decks.map((d) => (d.path ? { path: d.path, pos: Math.round(d.snap.pos * 100) / 100 } : null)) };
+  writeStore("session", s, clean ? 0 : 1000);
+}
+setInterval(() => saveSession(), 5000);
+
+async function recoverSession() {
+  const crash = await takeCrashLog().catch(() => null);
+  const last = await readStore<Session>("session", { clean: true, decks: [] });
+  saveSession(); // this run is now "not cleanly closed" until quit
+  const toRestore = last.decks.map((d, i) => (d ? { ...d, i } : null)).filter((d) => d !== null);
+  if (last.clean || !toRestore.length) {
+    if (crash) toast("OpenDeck crashed last time. A crash report was saved in its data folder (crash.log.old).", 7000);
+    return;
+  }
+  const msg = (crash ? "OpenDeck crashed last time." : "OpenDeck did not close normally last time.") + " Reload the tracks that were on the decks?";
+  if (!(await confirmBox(msg, "Restore"))) return;
+  for (const d of toRestore) {
+    if (await decks[d.i].load(d.path)) ctl({ t: "seek", deck: d.i, sec: d.pos });
+  }
+}
+
 // ---------- state polling + drawing ----------
+const dspEl = $("dsp");
 async function loop() {
   for (;;) {
     try {
@@ -142,6 +224,15 @@ async function loop() {
         pads.update(s.pads);
         $("vu-ml").style.setProperty("--v", `${Math.min(100, s.master[0] * 100)}%`);
         $("vu-mr").style.setProperty("--v", `${Math.min(100, s.master[1] * 100)}%`);
+        if (recording && s.rec === null) {
+          // The recorder stopped by itself (e.g. disk full).
+          recording = false;
+          recBtn.classList.remove("on");
+          stopRecording().then((p) => toast(`Recording stopped: ${p}`)).catch((e) => toast(String(e), 8000));
+        }
+        recTime.textContent = s.rec !== null ? fmtTime(s.rec).replace(/.d$/, "") : "";
+        dspEl.textContent = `DSP ${Math.round(s.dsp * 100)}%`;
+        dspEl.classList.toggle("hot", s.dsp > 0.7);
       }
       decks.forEach((d) => d.draw());
     } catch (e) {
@@ -168,6 +259,15 @@ for (let i = 0; i < 4; i++) {
   keys[`F${i + 1}`] = { down: () => decks[0].hotCue(i) };
   keys[`F${i + 5}`] = { down: () => decks[1].hotCue(i) };
 }
+// Loops, jumps, FX.
+const deckExtra = (d: number, loop: string, back: string, fwd: string, fx: string) => {
+  keys[loop] = { down: () => ctl({ t: "loopAuto", deck: d, beats: 4 }) };
+  keys[back] = { down: () => ctl({ t: "beatJump", deck: d, beats: -4 }) };
+  keys[fwd] = { down: () => ctl({ t: "beatJump", deck: d, beats: 4 }) };
+  keys[fx] = { down: () => mixer.toggleFx(d) };
+};
+deckExtra(0, "KeyR", "KeyD", "KeyF", "KeyC");
+deckExtra(1, "KeyU", "KeyH", "KeyJ", "KeyN");
 keys.ArrowLeft = { down: () => mixer.setXfader(0) };
 keys.ArrowDown = { down: () => mixer.setXfader(0.5) };
 keys.ArrowRight = { down: () => mixer.setXfader(1) };
@@ -265,3 +365,5 @@ getCurrentWebview().onDragDropEvent(async (ev) => {
 await bootAudio();
 await Promise.all([pads.restore(), library.init()]);
 loop();
+initMidi({ decks, mixer, library, pads }).catch((e) => console.error("midi", e));
+recoverSession();

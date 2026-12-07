@@ -16,6 +16,14 @@ export interface Settings {
   scratchSens: number;
   nudge: number;
   timeMode: "remaining" | "elapsed";
+  autoGain: boolean;
+  keylockDefault: boolean;
+  quantizeDefault: boolean;
+  slipDefault: boolean;
+  padModeDefault: "cues" | "loop" | "roll" | "jump";
+  // Controller
+  jogTicks: number;
+  jogScratchOnly: boolean;
   // Display
   uiScale: number;
   waveZoom: number;
@@ -42,6 +50,13 @@ export const DEFAULTS: Settings = {
   scratchSens: 1,
   nudge: 4,
   timeMode: "remaining",
+  autoGain: true,
+  keylockDefault: false,
+  quantizeDefault: true,
+  slipDefault: false,
+  padModeDefault: "cues",
+  jogTicks: 720,
+  jogScratchOnly: false,
   uiScale: 1,
   waveZoom: 7,
   waveSize: "m",
@@ -100,7 +115,20 @@ interface Field {
 
 const ms = (v: number) => (v < 0.02 ? "Instant" : `${Math.round(v * 1000)} ms`);
 
-const SECTIONS: { title: string; fields: Field[] }[] = [
+interface Section {
+  title: string;
+  fields: Field[];
+  /** Extra content under the fields (e.g. the MIDI learn table). */
+  custom?: () => HTMLElement | Promise<HTMLElement>;
+}
+
+/** Let other modules add content to a section (avoids import cycles). */
+export function addSettingsContent(title: string, render: () => HTMLElement | Promise<HTMLElement>) {
+  const s = SECTIONS.find((x) => x.title === title);
+  if (s) s.custom = render;
+}
+
+const SECTIONS: Section[] = [
   {
     title: "Audio",
     fields: [
@@ -124,6 +152,11 @@ const SECTIONS: { title: string; fields: Field[] }[] = [
       { key: "hotcuePlays", label: "Hot cue starts playback when paused", kind: "toggle" },
       { key: "loadLock", label: "Block loading onto a playing deck", kind: "toggle", hint: "Protects you from replacing the track that is on air." },
       { key: "timeMode", label: "Time display", kind: "select", options: [["remaining", "Remaining"], ["elapsed", "Elapsed"]] },
+      { key: "autoGain", label: "Auto-gain on load", kind: "toggle", hint: "Sets TRIM so every track plays at a similar loudness." },
+      { key: "quantizeDefault", label: "Quantize on at start", kind: "toggle", hint: "Hot cues, loops and beat jumps snap to the beat grid." },
+      { key: "keylockDefault", label: "Key lock on at start", kind: "toggle", hint: "Tempo changes keep the original pitch. Uses a little more CPU." },
+      { key: "slipDefault", label: "Slip on at start", kind: "toggle" },
+      { key: "padModeDefault", label: "Pad mode at start", kind: "select", options: [["cues", "Hot cues"], ["loop", "Auto loop"], ["roll", "Loop roll"], ["jump", "Beat jump"]] },
       { key: "scratchSens", label: "Scratch sensitivity", kind: "range", min: 0.5, max: 2, step: 0.05, fmt: (v) => `${v.toFixed(2)}×` },
       { key: "motorStart", label: "Vinyl start time", kind: "range", min: 0.008, max: 1, step: 0.01, fmt: ms, hint: "How long the platter takes to reach speed when you press play." },
       { key: "motorStop", label: "Vinyl brake time", kind: "range", min: 0.008, max: 2, step: 0.01, fmt: ms, hint: "Longer values give a turntable power-down effect on pause." },
@@ -134,6 +167,13 @@ const SECTIONS: { title: string; fields: Field[] }[] = [
     fields: [
       { key: "xfCurve", label: "Crossfader curve", kind: "select", options: [["smooth", "Smooth (blends)"], ["dipless", "Dipless"], ["scratch", "Scratch (sharp cut)"]] },
       { key: "eqKill", label: "EQ knobs kill fully at minimum", kind: "toggle", hint: "Off: minimum is −26 dB instead of silence." },
+    ],
+  },
+  {
+    title: "Controller",
+    fields: [
+      { key: "jogTicks", label: "Jog wheel resolution", kind: "select", hint: "Ticks per full turn. If scratching runs too fast or slow, change this.", options: [["360", "360"], ["720", "720 (DDJ series)"], ["1024", "1024"], ["2048", "2048"]] },
+      { key: "jogScratchOnly", label: "Jog top always scratches", kind: "toggle", hint: "Off: touching the jog top scratches, turning the side bends the pitch." },
     ],
   },
   {
@@ -169,7 +209,9 @@ export function initSettingsDialog() {
         return b;
       }),
     );
-    const rows = await Promise.all(SECTIONS[active].fields.map(fieldRow));
+    const sec = SECTIONS[active];
+    const rows: HTMLElement[] = await Promise.all(sec.fields.map(fieldRow));
+    if (sec.custom) rows.push(await sec.custom());
     body.replaceChildren(...rows);
   };
 

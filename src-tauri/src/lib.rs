@@ -7,7 +7,7 @@ use std::{
 
 use opendeck_engine::{self as engine, Command, Ctl, EngineHandle, PADS, Track};
 use serde::Serialize;
-use tauri::{Manager, State, ipc::Response};
+use tauri::{Emitter, Manager, State, ipc::Response};
 
 #[derive(Default)]
 struct AppState {
@@ -15,6 +15,8 @@ struct AppState {
     /// Kept so they can be re-sent to a restarted engine and served to the UI.
     decks: Mutex<[Option<Arc<Track>>; 2]>,
     pads: Mutex<Vec<Option<Arc<Track>>>>,
+    /// Open MIDI input ports (dropping a connection closes the port).
+    midi: Mutex<Vec<midir::MidiInputConnection<()>>>,
 }
 
 impl AppState {
@@ -34,6 +36,10 @@ struct TrackInfo {
     first_beat: f64,
     sample_rate: u32,
     waveform_bin: usize,
+    /// 0..11 major (C..B), 12..23 minor, -1 unknown.
+    key: i8,
+    /// Suggested trim to reach the target loudness.
+    gain_db: f32,
 }
 
 impl From<&Track> for TrackInfo {
@@ -46,6 +52,8 @@ impl From<&Track> for TrackInfo {
             first_beat: t.analysis.first_beat,
             sample_rate: t.sample_rate,
             waveform_bin: engine::WAVEFORM_BIN,
+            key: t.analysis.key,
+            gain_db: t.analysis.gain_db,
         }
     }
 }
@@ -148,6 +156,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(state)
         .setup(|app| {
+            install_crash_log(app.handle());
             // OpenDeck always fills the screen's work area (screen minus taskbar).
             // The window is frameless with its own title bar, so this is exact,
             // and it snaps back if Windows moves or resizes it.
@@ -172,6 +181,12 @@ pub fn run() {
             pad_load,
             control,
             poll,
+            start_recording,
+            stop_recording,
+            open_folder,
+            midi_inputs,
+            midi_open,
+            take_crash_log,
             store_read,
             store_write,
             expand_paths
@@ -269,4 +284,117 @@ async fn expand_paths(paths: Vec<PathBuf>) -> Vec<String> {
     })
     .await
     .unwrap_or_default()
+}
+
+// ---------- recording ----------
+
+fn recordings_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let base = app.path().audio_dir().or_else(|_| app.path().document_dir()).map_err(|e| e.to_string())?;
+    let dir = base.join("OpenDeck Recordings");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir)
+}
+
+/// Start recording the master output to Music/OpenDeck Recordings/<name>.wav.
+#[tauri::command]
+fn start_recording(name: String, app: tauri::AppHandle, state: State<AppState>) -> Result<String, String> {
+    let safe: String = name.chars().map(|c| if c.is_alphanumeric() || " -_".contains(c) { c } else { '_' }).collect();
+    let mut path = recordings_dir(&app)?.join(format!("{}.wav", safe.trim()));
+    // Never overwrite an earlier take.
+    let mut n = 2;
+    while path.exists() {
+        path = path.with_file_name(format!("{} ({n}).wav", safe.trim()));
+        n += 1;
+    }
+    let mut e = state.engine.lock().unwrap();
+    let e = e.as_mut().ok_or("Audio is not running")?;
+    e.start_recording(path.clone())?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+fn stop_recording(state: State<AppState>) -> Result<String, String> {
+    let mut e = state.engine.lock().unwrap();
+    let e = e.as_mut().ok_or("Audio is not running")?;
+    e.stop_recording().map(|p| p.to_string_lossy().into_owned())
+}
+
+/// Show a file (or folder) in Explorer. With no path, opens the recordings folder.
+#[tauri::command]
+fn open_folder(path: Option<PathBuf>, app: tauri::AppHandle) -> Result<(), String> {
+    let mut cmd = std::process::Command::new("explorer");
+    match path {
+        Some(p) if p.is_file() => cmd.arg(format!("/select,{}", p.display())),
+        Some(p) => cmd.arg(p),
+        None => cmd.arg(recordings_dir(&app)?),
+    };
+    cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
+// ---------- MIDI controllers ----------
+
+#[tauri::command]
+fn midi_inputs() -> Result<Vec<String>, String> {
+    let m = midir::MidiInput::new("OpenDeck").map_err(|e| e.to_string())?;
+    Ok(m.ports().iter().filter_map(|p| m.port_name(p).ok()).collect())
+}
+
+/// Open the named MIDI inputs (closing any others). Messages arrive as "midi" events: [status, data1, data2].
+#[tauri::command]
+fn midi_open(names: Vec<String>, app: tauri::AppHandle, state: State<AppState>) -> Result<Vec<String>, String> {
+    let mut conns = state.midi.lock().unwrap();
+    conns.clear();
+    let mut opened = Vec::new();
+    for name in names {
+        let mut input = midir::MidiInput::new("OpenDeck").map_err(|e| e.to_string())?;
+        input.ignore(midir::Ignore::All);
+        let Some(port) = input.ports().into_iter().find(|p| input.port_name(p).ok().as_deref() == Some(name.as_str())) else {
+            continue;
+        };
+        let app2 = app.clone();
+        let conn = input
+            .connect(
+                &port,
+                "opendeck-in",
+                move |_t, msg, _| {
+                    if msg.len() >= 2 {
+                        let _ = app2.emit("midi", [msg[0], msg[1], msg.get(2).copied().unwrap_or(0)]);
+                    }
+                },
+                (),
+            )
+            .map_err(|e| format!("{name}: {e}"))?;
+        conns.push(conn);
+        opened.push(name);
+    }
+    Ok(opened)
+}
+
+// ---------- crash log ----------
+
+fn install_crash_log(app: &tauri::AppHandle) {
+    let Ok(dir) = app.path().app_data_dir() else { return };
+    let _ = std::fs::create_dir_all(&dir);
+    let file = dir.join("crash.log");
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let when = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let thread = std::thread::current().name().unwrap_or("unnamed").to_owned();
+        let bt = std::backtrace::Backtrace::force_capture();
+        let text = format!("OpenDeck {} crashed (unix time {when}) in thread '{thread}':\n{info}\n\n{bt}\n", env!("CARGO_PKG_VERSION"));
+        let _ = std::fs::write(&file, text);
+        default(info);
+    }));
+}
+
+/// The last crash report, if OpenDeck crashed last time (kept as crash.log.old once read).
+#[tauri::command]
+fn take_crash_log(app: tauri::AppHandle) -> Option<String> {
+    let p = app.path().app_data_dir().ok()?.join("crash.log");
+    let s = std::fs::read_to_string(&p).ok()?;
+    let _ = std::fs::rename(&p, p.with_extension("log.old"));
+    Some(s)
 }

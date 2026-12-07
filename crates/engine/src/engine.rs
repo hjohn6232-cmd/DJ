@@ -9,7 +9,9 @@ use std::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed},
         Mutex, mpsc,
     },
+    path::PathBuf,
     thread::JoinHandle,
+    time::{Duration, Instant},
 };
 
 use cpal::{
@@ -22,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     deck::{Deck, HOTCUES},
     dsp::{Param, soft_clip},
+    fx::{FxKind, FxUnit},
     mixer::{Channel, XfCurve, xfade_gains},
     soundboard::{PADS, Pad, PadMode},
     track::Track,
@@ -84,6 +87,30 @@ pub enum Ctl {
     Motor { start: f64, stop: f64 },
     /// Whether a hot cue pressed while paused starts playback.
     HotCuePlays { on: bool },
+    LoopAuto { deck: usize, beats: f64 },
+    LoopIn { deck: usize },
+    LoopOut { deck: usize },
+    /// Exit the active loop, or re-enable the last one.
+    Reloop { deck: usize },
+    LoopExit { deck: usize },
+    /// Multiply the loop length (0.5 = halve, 2 = double).
+    LoopScale { deck: usize, f: f64 },
+    /// Momentary loop with slip (held pad).
+    LoopRoll { deck: usize, beats: f64, on: bool },
+    BeatJump { deck: usize, beats: f64 },
+    Quantize { deck: usize, on: bool },
+    Slip { deck: usize, on: bool },
+    KeyLock { deck: usize, on: bool },
+    /// Key shift in semitones.
+    KeyShift { deck: usize, semis: f64 },
+    /// Beat grid override: tempo and first beat (seconds).
+    Grid { deck: usize, bpm: f64, beat: f64 },
+    Brake { deck: usize },
+    Spinback { deck: usize },
+    FxKind { deck: usize, kind: FxKind },
+    FxOn { deck: usize, on: bool },
+    FxAmount { deck: usize, v: f32 },
+    FxBeats { deck: usize, v: f32 },
 }
 
 pub enum Command {
@@ -127,6 +154,16 @@ pub struct DeckShared {
     pub sync: AtomicBool,
     pub level: Peak,
     pub hotcues: [AtomicF64; HOTCUES],
+    pub bpm: AtomicF64,
+    pub first_beat: AtomicF64,
+    pub loop_in: AtomicF64,
+    pub loop_out: AtomicF64,
+    pub loop_active: AtomicBool,
+    pub slip: AtomicBool,
+    pub slip_pos: AtomicF64,
+    pub quantize: AtomicBool,
+    pub keylock: AtomicBool,
+    pub key_shift: AtomicF64,
 }
 
 #[derive(Default)]
@@ -136,9 +173,14 @@ pub struct Shared {
     pub pads_playing: AtomicU32,
     pub sample_rate: AtomicU32,
     pub channels: AtomicU32,
+    pub recording: AtomicBool,
+    pub rec_frames: AtomicU64,
+    /// Audio callback time / buffer time (peak, decaying).
+    pub dsp_load: AtomicF64,
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DeckSnapshot {
     pub pos: f64,
     pub speed: f64,
@@ -149,6 +191,17 @@ pub struct DeckSnapshot {
     pub level: f32,
     /// Hot cue positions in seconds (null = empty).
     pub hotcues: Vec<Option<f64>>,
+    pub bpm: f64,
+    pub first_beat: f64,
+    pub loop_in: Option<f64>,
+    pub loop_out: Option<f64>,
+    pub loop_active: bool,
+    pub slip: bool,
+    /// Where slip mode will return to (while scratching / looping).
+    pub slip_pos: Option<f64>,
+    pub quantize: bool,
+    pub keylock: bool,
+    pub key_shift: f64,
 }
 
 #[derive(Serialize)]
@@ -156,10 +209,15 @@ pub struct Snapshot {
     pub decks: [DeckSnapshot; 2],
     pub master: [f32; 2],
     pub pads: u32,
+    /// Seconds recorded, while recording.
+    pub rec: Option<f64>,
+    /// Audio processing load, 0..1 of the available time.
+    pub dsp: f64,
 }
 
 impl Shared {
     pub fn snapshot(&self) -> Snapshot {
+        let fin = |v: f64| Some(v).filter(|v| v.is_finite());
         let d = |s: &DeckShared| DeckSnapshot {
             pos: s.pos_sec.get(),
             speed: s.speed.get(),
@@ -168,12 +226,26 @@ impl Shared {
             playing: s.playing.load(Relaxed),
             sync: s.sync.load(Relaxed),
             level: s.level.take(),
-            hotcues: s.hotcues.iter().map(|h| Some(h.get()).filter(|v| v.is_finite())).collect(),
+            hotcues: s.hotcues.iter().map(|h| fin(h.get())).collect(),
+            bpm: s.bpm.get(),
+            first_beat: s.first_beat.get(),
+            loop_in: fin(s.loop_in.get()),
+            loop_out: fin(s.loop_out.get()),
+            loop_active: s.loop_active.load(Relaxed),
+            slip: s.slip.load(Relaxed),
+            slip_pos: fin(s.slip_pos.get()),
+            quantize: s.quantize.load(Relaxed),
+            keylock: s.keylock.load(Relaxed),
+            key_shift: s.key_shift.get(),
         };
         Snapshot {
             decks: [d(&self.decks[0]), d(&self.decks[1])],
             master: [self.master[0].take(), self.master[1].take()],
             pads: self.pads_playing.load(Relaxed),
+            rec: self.recording.load(Relaxed).then(|| {
+                self.rec_frames.load(Relaxed) as f64 / self.sample_rate.load(Relaxed).max(1) as f64
+            }),
+            dsp: self.dsp_load.get(),
         }
     }
 }
@@ -184,6 +256,7 @@ struct Mix {
     rate: f64,
     decks: [Deck; 2],
     channels: [Channel; 2],
+    fx: [FxUnit; 2],
     pads: Vec<Pad>,
     xfader: Param,
     curve: XfCurve,
@@ -197,6 +270,7 @@ struct Mix {
     pad_buf: Vec<f32>,
     commands: Consumer<Command>,
     trash: Producer<Arc<Track>>,
+    rec: Producer<f32>,
     shared: Arc<Shared>,
 }
 
@@ -285,6 +359,28 @@ impl Mix {
                 }
             }
             Ctl::HotCuePlays { on } => self.decks.iter_mut().for_each(|d| d.hotcue_plays = on),
+            Ctl::LoopAuto { deck, beats } if deck_ok(deck) => self.decks[deck].auto_loop(beats),
+            Ctl::LoopIn { deck } if deck_ok(deck) => self.decks[deck].loop_in_here(),
+            Ctl::LoopOut { deck } if deck_ok(deck) => self.decks[deck].loop_out_here(),
+            Ctl::Reloop { deck } if deck_ok(deck) => self.decks[deck].reloop(),
+            Ctl::LoopExit { deck } if deck_ok(deck) => self.decks[deck].loop_exit(),
+            Ctl::LoopScale { deck, f } if deck_ok(deck) => self.decks[deck].loop_scale(f.clamp(0.25, 4.0)),
+            Ctl::LoopRoll { deck, beats, on } if deck_ok(deck) => self.decks[deck].loop_roll(beats, on),
+            Ctl::BeatJump { deck, beats } if deck_ok(deck) => self.decks[deck].beat_jump(beats),
+            Ctl::Quantize { deck, on } if deck_ok(deck) => self.decks[deck].quantize = on,
+            Ctl::Slip { deck, on } if deck_ok(deck) => self.decks[deck].slip = on,
+            Ctl::KeyLock { deck, on } if deck_ok(deck) => self.decks[deck].keylock = on,
+            Ctl::KeyShift { deck, semis } if deck_ok(deck) => self.decks[deck].key_shift = semis.clamp(-12.0, 12.0),
+            Ctl::Grid { deck, bpm, beat } if deck_ok(deck) => self.decks[deck].set_grid(bpm, beat),
+            Ctl::Brake { deck } if deck_ok(deck) => {
+                let t = self.decks[deck].stop_tau.max(1.2);
+                self.decks[deck].brake(t)
+            }
+            Ctl::Spinback { deck } if deck_ok(deck) => self.decks[deck].spinback(),
+            Ctl::FxKind { deck, kind } if deck_ok(deck) => self.fx[deck].set_kind(kind),
+            Ctl::FxOn { deck, on } if deck_ok(deck) => self.fx[deck].on = on,
+            Ctl::FxAmount { deck, v } if deck_ok(deck) => self.fx[deck].amount = v.clamp(0.0, 1.0),
+            Ctl::FxBeats { deck, v } if deck_ok(deck) => self.fx[deck].beats = v.clamp(1.0 / 16.0, 8.0),
             _ => {}
         }
     }
@@ -304,23 +400,19 @@ impl Mix {
         self.follow_tempo(d);
 
         // Align beat phase if the master deck is running.
-        let (td, to) = match (&self.decks[d].track, &self.decks[o].track) {
-            (Some(a), Some(b)) => (a.clone(), b.clone()),
-            _ => return,
-        };
-        if !self.decks[o].playing {
+        if self.decks[d].track.is_none() || self.decks[o].track.is_none() || !self.decks[o].playing {
             return;
         }
-        let period = |t: &Track| 60.0 / t.analysis.bpm * t.sample_rate as f64;
-        let phase = |pos: f64, t: &Track| ((pos - t.analysis.first_beat * t.sample_rate as f64) / period(t)).rem_euclid(1.0);
-        let (po, ps) = (phase(self.decks[o].pos, &to), phase(self.decks[d].pos, &td));
+        // Each deck's own (possibly user-corrected) beat grid.
+        let (po, ps) = (self.decks[o].beat_phase(), self.decks[d].beat_phase());
         let mut diff = po - ps;
         if diff > 0.5 {
             diff -= 1.0;
         } else if diff < -0.5 {
             diff += 1.0;
         }
-        self.decks[d].pos += diff * period(&td);
+        let p = self.decks[d].period();
+        self.decks[d].pos += diff * p;
     }
 
     fn follow_tempo(&mut self, d: usize) {
@@ -361,7 +453,11 @@ impl Mix {
         for d in 0..2 {
             let buf = &mut self.deck_buf[d][..n * 2];
             self.decks[d].render(buf, self.rate);
-            levels[d] = self.channels[d].process(buf);
+            let dk = &self.decks[d];
+            let beat_sec = if dk.bpm() > 0.0 { 60.0 / (dk.bpm() * dk.rate.max(0.05)) } else { 0.0 };
+            self.channels[d].process(buf);
+            self.fx[d].process(buf, beat_sec as f32);
+            levels[d] = buf.iter().fold(0f32, |m, v| m.max(v.abs()));
         }
         let pb = &mut self.pad_buf[..n * 2];
         pb.fill(0.0);
@@ -370,6 +466,7 @@ impl Mix {
         }
 
         let (pfl_a, pfl_b) = (self.channels[0].pfl, self.channels[1].pfl);
+        let recording = self.shared.recording.load(Relaxed);
         let mut peak = [0f32; 2];
         for i in 0..n {
             let (xa, xb) = xfade_gains(self.xfader.next(), self.curve, self.xf_reverse);
@@ -389,6 +486,10 @@ impl Mix {
                     cue[c] += b;
                 }
                 peak[c] = peak[c].max(m[c].abs());
+            }
+            if recording {
+                let _ = self.rec.push(m[0]);
+                let _ = self.rec.push(m[1]);
             }
             let ph = [
                 soft_clip((cue[0] * (1.0 - cm) + m[0] * cm) * hv),
@@ -437,6 +538,16 @@ impl Mix {
             for (h, v) in s.hotcues.iter().zip(d.hotcues) {
                 h.set(v / sr);
             }
+            s.bpm.set(d.bpm);
+            s.first_beat.set(d.first_beat);
+            s.loop_in.set(d.loop_in / sr);
+            s.loop_out.set(d.loop_out / sr);
+            s.loop_active.store(d.loop_active, Relaxed);
+            s.slip.store(d.slip, Relaxed);
+            s.slip_pos.set(d.slip_position().map_or(f64::NAN, |p| p / sr));
+            s.quantize.store(d.quantize, Relaxed);
+            s.keylock.store(d.keylock, Relaxed);
+            s.key_shift.set(d.key_shift);
         }
         let mut bits = 0u32;
         for (i, p) in self.pads.iter().enumerate() {
@@ -487,6 +598,8 @@ pub fn list_devices() -> Vec<DeviceInfo> {
 pub struct EngineHandle {
     commands: Producer<Command>,
     trash: Consumer<Arc<Track>>,
+    rec_rx: Arc<Mutex<Consumer<f32>>>,
+    rec_thread: Option<JoinHandle<Result<PathBuf, String>>>,
     pub shared: Arc<Shared>,
     pub status: AudioStatus,
     stop: Option<mpsc::Sender<()>>,
@@ -503,6 +616,78 @@ impl EngineHandle {
         self.send(Command::Ctl(c));
     }
 
+    pub fn is_recording(&self) -> bool {
+        self.rec_thread.is_some()
+    }
+
+    /// Start recording the master output to a 16-bit WAV file.
+    pub fn start_recording(&mut self, path: PathBuf) -> Result<(), String> {
+        if self.rec_thread.is_some() {
+            return Err("Already recording".into());
+        }
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: self.status.sample_rate,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::create(&path, spec).map_err(|e| format!("Cannot create recording: {e}"))?;
+        let rx = self.rec_rx.clone();
+        let shared = self.shared.clone();
+        {
+            // Drop anything left over from an earlier take.
+            let mut r = rx.lock().unwrap();
+            let n = r.slots();
+            if let Ok(c) = r.read_chunk(n) {
+                c.commit_all();
+            }
+        }
+        shared.rec_frames.store(0, Relaxed);
+        shared.recording.store(true, Relaxed);
+        let t = std::thread::Builder::new()
+            .name("opendeck-recorder".into())
+            .spawn(move || {
+                let mut samples = 0u64;
+                loop {
+                    let active = shared.recording.load(Relaxed);
+                    let n = {
+                        let mut r = rx.lock().unwrap();
+                        let n = r.slots();
+                        if n > 0 {
+                            let chunk = r.read_chunk(n).map_err(|e| e.to_string())?;
+                            let (a, b) = chunk.as_slices();
+                            for v in a.iter().chain(b) {
+                                if let Err(e) = writer.write_sample((v.clamp(-1.0, 1.0) * 32767.0) as i16) {
+                                    shared.recording.store(false, Relaxed);
+                                    return Err(format!("Recording stopped (disk full?): {e}"));
+                                }
+                            }
+                            chunk.commit_all();
+                        }
+                        n
+                    };
+                    samples += n as u64;
+                    shared.rec_frames.store(samples / 2, Relaxed);
+                    if !active && n == 0 {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                writer.finalize().map_err(|e| e.to_string())?;
+                Ok(path)
+            })
+            .map_err(|e| e.to_string())?;
+        self.rec_thread = Some(t);
+        Ok(())
+    }
+
+    /// Stop recording; returns the finished file.
+    pub fn stop_recording(&mut self) -> Result<PathBuf, String> {
+        self.shared.recording.store(false, Relaxed);
+        let t = self.rec_thread.take().ok_or("Not recording")?;
+        t.join().map_err(|_| "Recorder crashed".to_string())?
+    }
+
     /// Free tracks the audio thread has finished with.
     pub fn collect_garbage(&mut self) {
         while self.trash.pop().is_ok() {}
@@ -511,6 +696,9 @@ impl EngineHandle {
 
 impl Drop for EngineHandle {
     fn drop(&mut self) {
+        if self.rec_thread.is_some() {
+            let _ = self.stop_recording();
+        }
         drop(self.stop.take());
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -522,6 +710,8 @@ impl Drop for EngineHandle {
 pub fn start(device_name: Option<&str>) -> Result<EngineHandle, String> {
     let (cmd_tx, cmd_rx) = RingBuffer::<Command>::new(4096);
     let (trash_tx, trash_rx) = RingBuffer::<Arc<Track>>::new(64);
+    // 4 s of stereo at up to 96 kHz between the audio thread and the recorder.
+    let (rec_tx, rec_rx) = RingBuffer::<f32>::new(96_000 * 2 * 4);
     let shared = Arc::new(Shared::default());
     let (stop_tx, stop_rx) = mpsc::channel::<()>();
     let (ready_tx, ready_rx) = mpsc::channel::<Result<AudioStatus, String>>();
@@ -532,7 +722,7 @@ pub fn start(device_name: Option<&str>) -> Result<EngineHandle, String> {
     let thread = std::thread::Builder::new()
         .name("opendeck-audio".into())
         .spawn(move || {
-            let result = open_stream(name.as_deref(), cmd_rx, trash_tx, shared2);
+            let result = open_stream(name.as_deref(), cmd_rx, trash_tx, rec_tx, shared2);
             match result {
                 Ok((stream, status)) => {
                     let _ = ready_tx.send(Ok(status));
@@ -547,13 +737,23 @@ pub fn start(device_name: Option<&str>) -> Result<EngineHandle, String> {
         .map_err(|e| e.to_string())?;
 
     let status = ready_rx.recv().map_err(|_| "Audio thread failed".to_string())??;
-    Ok(EngineHandle { commands: cmd_tx, trash: trash_rx, shared, status, stop: Some(stop_tx), thread: Some(thread) })
+    Ok(EngineHandle {
+        commands: cmd_tx,
+        trash: trash_rx,
+        rec_rx: Arc::new(Mutex::new(rec_rx)),
+        rec_thread: None,
+        shared,
+        status,
+        stop: Some(stop_tx),
+        thread: Some(thread),
+    })
 }
 
 fn open_stream(
     name: Option<&str>,
     commands: Consumer<Command>,
     trash: Producer<Arc<Track>>,
+    rec: Producer<f32>,
     shared: Arc<Shared>,
 ) -> Result<(cpal::Stream, AudioStatus), String> {
     let host = cpal::default_host();
@@ -590,6 +790,7 @@ fn open_stream(
         rate: sr as f64,
         decks: [Deck::default(), Deck::default()],
         channels: [Channel::new(fs), Channel::new(fs)],
+        fx: [FxUnit::new(fs), FxUnit::new(fs)],
         pads: (0..PADS).map(|_| Pad::default()).collect(),
         xfader: Param::new(0.5),
         curve: XfCurve::Smooth,
@@ -603,6 +804,7 @@ fn open_stream(
         pad_buf: vec![0.0; MAX_BLOCK * 2],
         commands,
         trash,
+        rec,
         shared,
     };
 
@@ -644,7 +846,15 @@ fn build<T: SizedSample + FromSample<f32>>(
                     }
                 }
                 match local.as_mut() {
-                    Some(m) => m.process(data, out_ch),
+                    Some(m) => {
+                        let t0 = Instant::now();
+                        m.process(data, out_ch);
+                        // Load = time spent / time available for this buffer.
+                        let avail = (data.len() / out_ch) as f64 / m.rate;
+                        let load = t0.elapsed().as_secs_f64() / avail.max(1e-6);
+                        let s = &m.shared.dsp_load;
+                        s.set(load.max(s.get() * 0.995));
+                    }
                     None => data.fill(T::EQUILIBRIUM),
                 }
             },
@@ -661,5 +871,99 @@ fn build<T: SizedSample + FromSample<f32>>(
             make(&cfg).map_err(|e| e.to_string())
         }
         Err(e) => Err(e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod perf_tests {
+    use super::*;
+    use crate::analysis::Analysis;
+
+    fn offline_mix(fs: f32) -> (Mix, Consumer<f32>) {
+        let (_ctx, crx) = RingBuffer::<Command>::new(16);
+        let (ttx, _trx) = RingBuffer::<Arc<Track>>::new(16);
+        let (rtx, rrx) = RingBuffer::<f32>::new(fs as usize * 2 * 4);
+        let mix = Mix {
+            rate: fs as f64,
+            decks: [Deck::default(), Deck::default()],
+            channels: [Channel::new(fs), Channel::new(fs)],
+            fx: [FxUnit::new(fs), FxUnit::new(fs)],
+            pads: (0..PADS).map(|_| Pad::default()).collect(),
+            xfader: Param::new(0.5),
+            curve: XfCurve::Smooth,
+            xf_reverse: false,
+            master: Param::new(0.8),
+            phones: Param::new(0.8),
+            cue_mix: Param::new(0.0),
+            pads_volume: Param::new(1.0),
+            routing: CueRouting::Off,
+            deck_buf: [vec![0.0; MAX_BLOCK * 2], vec![0.0; MAX_BLOCK * 2]],
+            pad_buf: vec![0.0; MAX_BLOCK * 2],
+            commands: crx,
+            trash: ttx,
+            rec: rtx,
+            shared: Arc::new(Shared::default()),
+        };
+        (mix, rrx)
+    }
+
+    fn noise_track(secs: usize) -> Arc<Track> {
+        let sr = 44100usize;
+        let frames = sr * secs;
+        let mut x = 12345u32;
+        let samples = (0..frames * 2)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                (x >> 18) as i16 - 8192
+            })
+            .collect();
+        let analysis = Analysis { bpm: 124.0, first_beat: 0.1, ..Analysis::default() };
+        Arc::new(Track { samples, sample_rate: sr as u32, frames, title: String::new(), artist: String::new(), analysis })
+    }
+
+    /// Worst-case load: both decks playing off-speed with key lock, a loop, FX on
+    /// both channels, a looping pad and recording. Run with
+    /// `cargo test -p opendeck-engine --release perf -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn perf_worst_case_mix() {
+        let fs = 48000.0;
+        let (mut m, mut rrx) = offline_mix(fs);
+        let t = noise_track(60);
+        for d in 0..2 {
+            m.decks[d].load(t.clone());
+            m.decks[d].rate = 1.06;
+            m.decks[d].keylock = true;
+            m.decks[d].toggle_play();
+            m.fx[d].on = true;
+        }
+        m.fx[1].set_kind(FxKind::Reverb);
+        m.fx[1].on = true;
+        m.decks[0].auto_loop(4.0);
+        m.pads[0].sound = Some(noise_track(2));
+        m.control(Ctl::PadMode { pad: 0, mode: PadMode::Loop });
+        m.control(Ctl::PadTrigger { pad: 0 });
+        m.shared.recording.store(true, Relaxed);
+
+        let block = 480; // 10 ms, like WASAPI shared mode
+        let mut out = vec![0f32; block * 2];
+        let secs = 20.0;
+        let blocks = (secs * fs as f64 / block as f64) as usize;
+        let t0 = Instant::now();
+        let mut worst = 0f64;
+        for _ in 0..blocks {
+            let b0 = Instant::now();
+            m.process(&mut out, 2);
+            worst = worst.max(b0.elapsed().as_secs_f64());
+            let n = rrx.slots();
+            rrx.read_chunk(n).unwrap().commit_all();
+        }
+        let el = t0.elapsed().as_secs_f64();
+        let avg_load = el / secs;
+        let worst_load = worst / (block as f64 / fs as f64);
+        println!("rendered {secs} s in {el:.3} s: average DSP load {:.1}%, worst block {:.1}%", avg_load * 100.0, worst_load * 100.0);
+        assert!(avg_load < 0.25, "average load too high for low-spec laptops");
     }
 }

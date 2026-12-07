@@ -1,6 +1,6 @@
 // Tracklists (playlists) and the track collection, with saved cue points and hot cues.
 import { invoke } from "@tauri-apps/api/core";
-import { ctl, DeckSnap, toast, TrackInfo } from "./api";
+import { ctl, DeckSnap, keyName, toast, TrackInfo } from "./api";
 import { readStore, writeStore } from "./store";
 import { confirmBox, el, fmtTime, promptText, showMenu } from "./widgets";
 
@@ -18,6 +18,14 @@ export interface TrackMeta {
   /** Hot cues (seconds, null = empty). */
   hotcues: (number | null)[];
   added: number;
+  /** Detected first beat (seconds). */
+  firstBeat?: number;
+  /** Detected key: 0..11 major, 12..23 minor, -1 unknown (undefined = analysed by an older version). */
+  key?: number;
+  /** Suggested trim (dB) to reach the target loudness. */
+  gainDb?: number;
+  /** User-corrected beat grid, if it differs from the detected one. */
+  grid?: { bpm: number; firstBeat: number } | null;
 }
 interface Playlist {
   id: string;
@@ -31,7 +39,13 @@ interface LibData {
 }
 
 const COLLECTION = "all";
-type SortKey = "title" | "artist" | "bpm" | "duration";
+type SortKey = "title" | "artist" | "bpm" | "key" | "duration";
+/** Sort keys along the Camelot wheel (1A, 1B, 2A, …) so compatible keys sit together. */
+const camelotOrder = (k: number | undefined) => {
+  const c = keyName(k ?? -1);
+  return c ? parseInt(c.camelot) * 2 + (c.camelot.endsWith("B") ? 1 : 0) : 99;
+};
+const shownBpm = (t: TrackMeta) => t.grid?.bpm ?? t.bpm;
 
 const fileName = (p: string) => p.split(/[\\/]/).pop()?.replace(/\.[^.]+$/, "") ?? p;
 const newId = () => Math.random().toString(36).slice(2, 10);
@@ -69,7 +83,11 @@ export class Library {
       this.data.current = this.data.playlists[0].id;
     }
     this.render();
-    for (const t of Object.values(this.data.tracks)) if (!t.analyzed) this.enqueue(t.path);
+    for (const t of Object.values(this.data.tracks)) {
+      // Tracks analysed before key detection existed get a background re-analysis.
+      if (t.analyzed && t.key === undefined) t.analyzed = false;
+      if (!t.analyzed) this.enqueue(t.path);
+    }
   }
 
   private save() {
@@ -110,7 +128,7 @@ export class Library {
     const hr = el("tr");
     const cols: [string, SortKey | null, string][] = [
       ["#", null, "c-num"], ["Title", "title", "c-title"], ["Artist", "artist", "c-artist"],
-      ["BPM", "bpm", "c-bpm"], ["Time", "duration", "c-time"], ["Cues", null, "c-cues"], ["Load", null, "c-load"],
+      ["BPM", "bpm", "c-bpm"], ["Key", "key", "c-key"], ["Time", "duration", "c-time"], ["Cues", null, "c-cues"], ["Load", null, "c-load"],
     ];
     for (const [label, key, cls] of cols) {
       const th = el("th", cls, label);
@@ -159,8 +177,12 @@ export class Library {
     if (this.sort) {
       const { key, dir } = this.sort;
       paths = [...paths].sort((a, b) => {
-        const x = this.data.tracks[a][key];
-        const y = this.data.tracks[b][key];
+        const val = (p: string) => {
+          const t = this.data.tracks[p];
+          return key === "key" ? camelotOrder(t.key) : key === "bpm" ? shownBpm(t) : t[key];
+        };
+        const x = val(a);
+        const y = val(b);
         return (typeof x === "number" ? x - (y as number) : String(x).localeCompare(String(y))) * dir;
       });
     }
@@ -212,7 +234,7 @@ export class Library {
     if (rows.length === 0) {
       const tr = el("tr", "empty");
       const td = el("td", "", this.search ? "No matches." : "Empty. Use “+ Add files”, “+ Add folder”, or drop files and folders here.");
-      td.colSpan = 7;
+      td.colSpan = 8;
       tr.append(td);
       rows.push(tr);
     }
@@ -232,7 +254,12 @@ export class Library {
     const title = el("td", "c-title", t.title);
     title.title = path;
     const artist = el("td", "c-artist", t.artist);
-    const bpm = el("td", "c-bpm", t.analyzed ? (t.bpm > 0 ? t.bpm.toFixed(1) : "—") : "…");
+    const b = shownBpm(t);
+    const bpm = el("td", "c-bpm", t.analyzed ? (b > 0 ? b.toFixed(1) : "—") : "…");
+    if (t.grid) bpm.title = "Beat grid corrected by you";
+    const k = keyName(t.key ?? -1);
+    const keyTd = el("td", "c-key", k ? k.camelot : t.analyzed && t.key !== undefined ? "—" : "…");
+    if (k) keyTd.title = k.name;
     const time = el("td", "c-time", t.duration ? fmtTime(t.duration).replace(/\.\d$/, "") : "");
     const cues = el("td", "c-cues");
     const n = t.hotcues.filter((h) => h !== null).length;
@@ -248,7 +275,7 @@ export class Library {
       });
       load.append(b);
     }
-    tr.append(num, title, artist, bpm, time, cues, load);
+    tr.append(num, title, artist, bpm, keyTd, time, cues, load);
 
     tr.addEventListener("click", () => this.select(path));
     tr.addEventListener("dblclick", () => this.onLoad(null, path));
@@ -455,6 +482,9 @@ export class Library {
     t.title = info.title || t.title;
     t.artist = info.artist;
     t.bpm = info.bpm;
+    t.firstBeat = info.first_beat;
+    t.key = info.key;
+    t.gainDb = info.gain_db;
     t.duration = info.duration;
     t.analyzed = true;
   }
@@ -475,6 +505,7 @@ export class Library {
     this.applyInfo(t, info);
     if (t.cue !== null) ctl({ t: "cueSet", deck, sec: t.cue });
     t.hotcues.forEach((h, idx) => h !== null && ctl({ t: "hotCueSet", deck, idx, sec: h }));
+    if (t.grid) ctl({ t: "grid", deck, bpm: t.grid.bpm, beat: t.grid.firstBeat });
     this.loadedAt[deck] = performance.now();
     this.lastCueKey[deck] = null;
     this.loadedPath[deck] = path;
@@ -489,6 +520,16 @@ export class Library {
     const t = this.data.tracks[path];
     if (!t) return;
     const r = (v: number | null) => (v === null ? null : Math.round(v * 1000) / 1000);
+    // Grid corrections: remember them only when they differ from what was detected.
+    if (s.bpm > 0) {
+      const changed = Math.abs(s.bpm - t.bpm) > 1e-4 || Math.abs(s.firstBeat - (t.firstBeat ?? s.firstBeat)) > 1e-4;
+      const grid = changed ? { bpm: Math.round(s.bpm * 1e4) / 1e4, firstBeat: Math.round(s.firstBeat * 1e4) / 1e4 } : null;
+      if (JSON.stringify(grid) !== JSON.stringify(t.grid ?? null)) {
+        t.grid = grid;
+        this.save();
+        this.renderTable();
+      }
+    }
     const hot = s.hotcues.map(r);
     const key = JSON.stringify([r(s.cue), hot]);
     if (key === this.lastCueKey[deck]) return;

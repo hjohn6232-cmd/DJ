@@ -11,6 +11,11 @@ export class Mixer {
   private vu: HTMLElement[] = [];
   private cueBtns: HTMLButtonElement[] = [];
   private eqKnobs: Knob[][] = [[], []];
+  private trims: Knob[] = [];
+  private fxOn: HTMLButtonElement[] = [];
+  private fxState = [false, false];
+  /** Controller targets: name -> set from a 0..1 value. */
+  private ctrls = new Map<string, (v: number) => void>();
   private pfl = [false, false];
   private curve = el("select");
   xfader!: HTMLInputElement;
@@ -18,7 +23,9 @@ export class Mixer {
   constructor(root: HTMLElement) {
     const strips = el("div", "strips");
     strips.append(this.strip(0), this.masterCol(), this.strip(1));
-    root.append(strips, this.crossfader());
+    const fx = el("div", "fx-row");
+    fx.append(this.fxUnit(0), this.fxUnit(1));
+    root.append(strips, fx, this.crossfader());
     onSettingChange((k) => {
       if (k === "eqKill") this.eqKnobs.forEach((ks, d) => ks.forEach((kn, band) => ctl({ t: "eq", deck: d, band, v: eq(kn.get()) })));
       if (k === "xfCurve") this.applyCurve();
@@ -32,14 +39,20 @@ export class Mixer {
     const band = (label: string, b: number) => {
       const k = knob({ label, value: 0.5, color: c, onChange: (v) => ctl({ t: "eq", deck: d, band: b, v: eq(v) }) });
       this.eqKnobs[d][b] = k;
+      this.ctrls.set(`eq${b}:${d}`, (v) => k.set(v));
       return k.el;
     };
+    const trim = knob({ label: "TRIM", value: 0.5, color: c, small: true, onChange: (v) => ctl({ t: "gain", deck: d, v: trimGain(v) }) });
+    this.trims[d] = trim;
+    this.ctrls.set(`trim:${d}`, (v) => trim.set(v));
+    const filter = knob({ label: "FILTER", min: -1, max: 1, value: 0, color: "#ffd23f", onChange: (v) => ctl({ t: "filter", deck: d, v }) });
+    this.ctrls.set(`filter:${d}`, (v) => filter.set(v * 2 - 1));
     s.append(
-      knob({ label: "TRIM", value: 0.5, color: c, small: true, onChange: (v) => ctl({ t: "gain", deck: d, v: trimGain(v) }) }).el,
+      trim.el,
       band("HI", 2),
       band("MID", 1),
       band("LOW", 0),
-      knob({ label: "FILTER", min: -1, max: 1, value: 0, color: "#ffd23f", onChange: (v) => ctl({ t: "filter", deck: d, v }) }).el,
+      filter.el,
     );
     const cue = el("button", "cue-btn", "CUE");
     cue.title = "Headphone cue";
@@ -54,11 +67,59 @@ export class Mixer {
       fader.value = "1";
       ctl({ t: "fader", deck: d, v: 1 });
     });
+    this.ctrls.set(`fader:${d}`, (v) => {
+      fader.value = String(v);
+      ctl({ t: "fader", deck: d, v: Math.pow(v, 1.5) });
+    });
     const vu = el("div", "meter v");
     this.vu[d] = vu;
     row.append(fader, vu);
     s.append(cue, row);
     return s;
+  }
+
+  /** Set a channel trim in dB (auto-gain on load). */
+  setTrimDb(d: number, db: number) {
+    this.trims[d].set(0.5 + Math.max(-12, Math.min(12, db)) / 24);
+  }
+
+  /** Beat-synced effect for one channel: type, length in beats, amount, on/off. */
+  private fxUnit(d: number) {
+    const box = el("div", "fx");
+    box.style.setProperty("--c", DECK_COLORS[d]);
+    const kind = el("select");
+    kind.title = "Effect";
+    for (const [v, l] of [["echo", "Echo"], ["reverb", "Reverb"], ["flanger", "Flanger"], ["crush", "Crush"]]) kind.add(new Option(l, v));
+    kind.addEventListener("change", () => {
+      ctl({ t: "fxKind", deck: d, kind: kind.value });
+      kind.blur();
+    });
+    const beats = el("select");
+    beats.title = "Echo time / flanger sweep, in beats";
+    for (const b of ["0.25", "0.5", "0.75", "1", "2", "4"]) beats.add(new Option(b === "0.25" ? "1/4" : b === "0.5" ? "1/2" : b === "0.75" ? "3/4" : b, b));
+    beats.value = "0.5";
+    beats.addEventListener("change", () => {
+      ctl({ t: "fxBeats", deck: d, v: Number(beats.value) });
+      beats.blur();
+    });
+    const amt = knob({ label: "FX", value: 0.5, max: 1, reset: 0.5, small: true, color: DECK_COLORS[d], onChange: (v) => ctl({ t: "fxAmount", deck: d, v }) });
+    const on = el("button", "small fx-on", "ON");
+    on.title = `Effect on/off for deck ${d === 0 ? "A" : "B"}`;
+    on.addEventListener("click", () => this.toggleFx(d));
+    this.fxOn[d] = on;
+    // Defaults go to the engine (and the sticky list for audio restarts).
+    ctl({ t: "fxKind", deck: d, kind: "echo" });
+    ctl({ t: "fxBeats", deck: d, v: 0.5 });
+    ctl({ t: "fxAmount", deck: d, v: 0.5 });
+    this.ctrls.set(`fxAmount:${d}`, (v) => amt.set(v));
+    box.append(kind, beats, amt.el, on);
+    return box;
+  }
+
+  toggleFx(d: number, on = !this.fxState[d]) {
+    this.fxState[d] = on;
+    this.fxOn[d].classList.toggle("on", on);
+    ctl({ t: "fxOn", deck: d, on });
   }
 
   togglePfl(d: number) {
@@ -109,6 +170,12 @@ export class Mixer {
   private applyCurve() {
     this.curve.value = settings.xfCurve;
     ctl({ t: "xfCurve", curve: settings.xfCurve });
+  }
+
+  /** Set a control from a controller (v = 0..1). Names: eq0..2, trim, filter, fader, fxAmount; xfader. */
+  midiSet(name: string, deck: number, v: number) {
+    if (name === "xfader") this.setXfader(v);
+    else this.ctrls.get(`${name}:${deck}`)?.(v);
   }
 
   setXfader(v: number) {

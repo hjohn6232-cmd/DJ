@@ -1,12 +1,21 @@
-// One deck: header, overview, hot cues, spinning platter (scratch), pitch fader,
-// transport, plus its scrolling waveform in the top strip.
-import { ctl, DeckSnap, loadTrack, toast, trackWaveform, TrackInfo } from "./api";
+// One deck: header, overview, performance pads (hot cues / loops / rolls / beat jump),
+// spinning platter (scratch), pitch fader, loop & mode tools, transport, plus its
+// scrolling waveform in the top strip.
+import { ctl, DeckSnap, keyName, loadTrack, toast, trackWaveform, TrackInfo } from "./api";
 import { settings } from "./settings";
-import { el, fitCanvas, fmtTime, vslider } from "./widgets";
+import { el, fitCanvas, fmtTime, MenuItem, promptText, showMenu, vslider } from "./widgets";
 
 /** Seconds of audio per platter revolution (33⅓ rpm). */
 const REV_SEC = 1.8;
 export const HOTCUE_COLORS = ["#ff4d6d", "#ff9f2e", "#ffd23f", "#7ee07e", "#2fd6c3", "#4da3ff", "#a77bff", "#ff6ad5"];
+
+export type PadMode = "cues" | "loop" | "roll" | "jump";
+export const PAD_MODES: PadMode[] = ["cues", "loop", "roll", "jump"];
+const MODE_LABEL: Record<PadMode, string> = { cues: "CUES", loop: "LOOP", roll: "ROLL", jump: "JUMP" };
+const LOOP_SIZES = [1 / 4, 1 / 2, 1, 2, 4, 8, 16, 32];
+const ROLL_SIZES = [1 / 16, 1 / 8, 1 / 4, 1 / 2, 1, 2, 4, 8];
+const JUMP_SIZES = [-16, -8, -4, -1, 1, 4, 8, 16];
+const beatsLabel = (b: number) => (b >= 1 ? String(b) : `1/${Math.round(1 / b)}`);
 
 /** Mix a hex colour towards black (f<0) or white (f>0). */
 function shade(hex: string, f: number) {
@@ -15,41 +24,61 @@ function shade(hex: string, f: number) {
   return `rgb(${ch.join(",")})`;
 }
 
+export const emptySnap = (): DeckSnap => ({
+  pos: 0, speed: 0, rate: 1, cue: 0, playing: false, sync: false, level: 0, hotcues: [],
+  bpm: 0, firstBeat: 0, loopIn: null, loopOut: null, loopActive: false, slip: false, slipPos: null,
+  quantize: false, keylock: false, keyShift: 0,
+});
+
 export class Deck {
   info: TrackInfo | null = null;
   path: string | null = null;
-  snap: DeckSnap = { pos: 0, speed: 0, rate: 1, cue: 0, playing: false, sync: false, level: 0, hotcues: [] };
+  snap: DeckSnap = emptySnap();
+  mode: PadMode = "cues";
   /** Called after a track has loaded (main wires this to the library). */
   onLoaded: (path: string, info: TrackInfo) => void = () => {};
+  /** Set by main: the other deck, for "match key". */
+  other: Deck | null = null;
 
   private wf: Uint8Array | null = null;
   private overviewImg: HTMLCanvasElement | null = null;
   private range = settings.pitchRange;
   private draggingPitch = false;
   private loading = false;
+  private taps: number[] = [];
+  private heldRoll = new Set<number>();
 
   private titleEl = el("div", "t", "No track loaded");
   private artistEl = el("div", "ar", "Load from a tracklist, drop a file here, or press LOAD");
   private bpmEl = el("div", "bpm", "--.-");
+  private keyEl = el("div", "key", "");
   private tempoEl = el("div", "tempo", "0.00%");
   private timeEl = el("div", "time", "-0:00.0");
   private overview = el("canvas", "overview");
   private platter = el("canvas", "platter");
-  private hotBtns: HTMLButtonElement[] = [];
+  private modeBtn = el("button", "padmode", "CUES");
+  private padBtns: HTMLButtonElement[] = [];
   private pitch!: HTMLInputElement;
   private rangeSel = el("select");
   private pitchVal = el("div", "val", "0.00%");
   private btnCue = el("button", "cue", "CUE");
   private btnPlay = el("button", "play", "▶ ❚❚");
   private btnSync = el("button", "sync", "SYNC");
+  private tools: Record<string, HTMLButtonElement> = {};
 
   constructor(public readonly idx: number, public readonly root: HTMLElement, private wave: HTMLCanvasElement) {
     this.build();
+    this.setMode("cues");
   }
 
   private get color() {
     const main = this.idx === 0 ? settings.colorA : settings.colorB;
     return { main, low: shade(main, -0.4), mid: shade(main, 0.35) };
+  }
+
+  /** Beat length in seconds at the track's own tempo (0 = unknown). */
+  private get beatSec() {
+    return this.snap.bpm > 0 ? 60 / this.snap.bpm : 0;
   }
 
   private build() {
@@ -59,8 +88,13 @@ export class Deck {
     const title = el("div", "deck-title");
     title.append(this.titleEl, this.artistEl);
     const stats = el("div", "deck-stats");
-    stats.append(this.bpmEl, this.tempoEl, this.timeEl);
+    const bpmRow = el("div", "bpm-row");
+    bpmRow.append(this.keyEl, this.bpmEl);
+    stats.append(bpmRow, this.tempoEl, this.timeEl);
     head.append(letter, title, stats);
+    this.bpmEl.title = "Click in time with the beat to tap the tempo";
+    this.bpmEl.addEventListener("pointerdown", () => this.tap());
+    this.keyEl.title = "Musical key (Camelot). Use GRID ▾ to shift or match it.";
 
     // Overview: click to jump.
     this.overview.addEventListener("pointerdown", (e) => {
@@ -69,22 +103,31 @@ export class Deck {
       ctl({ t: "seek", deck: d, sec: ((e.clientX - r.left) / r.width) * this.info.duration });
     });
 
-    // Hot cues: click empty = set, click set = jump, right-click / shift-click = clear.
-    const hot = el("div", "hotcues");
+    // Performance pads with a mode switch.
+    const pads = el("div", "hotcues");
+    this.modeBtn.title = "Pad mode: hot cues, auto loops, loop rolls, beat jump (click to change, right-click for the list)";
+    this.modeBtn.addEventListener("click", () => this.setMode(PAD_MODES[(PAD_MODES.indexOf(this.mode) + 1) % PAD_MODES.length]));
+    this.modeBtn.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      showMenu(e.clientX, e.clientY, PAD_MODES.map((m) => ({ label: MODE_LABEL[m], selected: m === this.mode, action: () => this.setMode(m) })));
+    });
+    pads.append(this.modeBtn);
     for (let i = 0; i < 8; i++) {
       const b = el("button", "hc", String(i + 1));
-      b.style.setProperty("--hc", HOTCUE_COLORS[i]);
       b.addEventListener("pointerdown", (e) => {
         if (e.button !== 0) return;
-        if (e.shiftKey) ctl({ t: "hotCueClear", deck: d, idx: i });
-        else this.hotCue(i);
+        b.setPointerCapture(e.pointerId);
+        if (e.shiftKey && this.mode === "cues") ctl({ t: "hotCueClear", deck: d, idx: i });
+        else this.padPress(i);
       });
+      b.addEventListener("pointerup", () => this.padRelease(i));
+      b.addEventListener("pointercancel", () => this.padRelease(i));
       b.addEventListener("contextmenu", (e) => {
         e.preventDefault();
-        ctl({ t: "hotCueClear", deck: d, idx: i });
+        if (this.mode === "cues") ctl({ t: "hotCueClear", deck: d, idx: i });
       });
-      this.hotBtns.push(b);
-      hot.append(b);
+      this.padBtns.push(b);
+      pads.append(b);
     }
 
     // Platter: drag to scratch.
@@ -140,6 +183,31 @@ export class Deck {
     const body = el("div", "deck-body");
     body.append(pw, pitchCol);
 
+    // Loop and mode tools.
+    const tools = el("div", "tools");
+    const tool = (key: string, label: string, title: string, fn: (e: MouseEvent) => void) => {
+      const b = el("button", "tool", label);
+      b.title = title;
+      b.addEventListener("click", (e) => {
+        fn(e);
+        b.blur();
+      });
+      this.tools[key] = b;
+      return b;
+    };
+    tools.append(
+      tool("in", "IN", "Loop in: mark the loop start here", () => ctl({ t: "loopIn", deck: d })),
+      tool("out", "OUT", "Loop out: close the loop here and start looping", () => ctl({ t: "loopOut", deck: d })),
+      tool("reloop", "⟲", "Exit the loop, or jump back into the last loop", () => ctl({ t: "reloop", deck: d })),
+      tool("half", "½", "Halve the loop", () => ctl({ t: "loopScale", deck: d, f: 0.5 })),
+      tool("double", "×2", "Double the loop", () => ctl({ t: "loopScale", deck: d, f: 2 })),
+      el("span", "sep"),
+      tool("q", "Q", "Quantize: hot cues, loops and jumps snap to the beat grid", () => this.setQuantize(!this.snap.quantize)),
+      tool("slip", "SLIP", "Slip: after a scratch, loop or roll the track carries on where it would have been", () => this.setSlip(!this.snap.slip)),
+      tool("keylock", "KEY", "Key lock: change the tempo without changing the pitch", () => this.setKeylock(!this.snap.keylock)),
+      tool("grid", "GRID ▾", "Beat grid and key tools", (e) => this.gridMenu(e)),
+    );
+
     // Transport.
     const tr = el("div", "transport");
     this.btnCue.addEventListener("pointerdown", () => ctl({ t: "cuePress", deck: d }));
@@ -155,17 +223,171 @@ export class Deck {
       b.addEventListener("pointerleave", () => this.nudge(0));
       return b;
     };
-    const load = el("button", "small load", "LOAD");
-    load.title = "Open a file on this deck";
-    load.addEventListener("click", () => this.pickFile());
-    tr.append(this.btnCue, this.btnPlay, this.btnSync, nudge("◀", -1), nudge("▶", 1), el("div", "spacer"), load);
+    const small = (label: string, title: string, fn: () => void) => {
+      const b = el("button", "small", label);
+      b.title = title;
+      b.addEventListener("click", fn);
+      return b;
+    };
+    tr.append(
+      this.btnCue, this.btnPlay, this.btnSync, nudge("◀", -1), nudge("▶", 1),
+      el("div", "spacer"),
+      small("BRAKE", "Vinyl brake: slow to a stop", () => ctl({ t: "brake", deck: d })),
+      small("SPIN", "Spin back: throw the record backwards", () => ctl({ t: "spinback", deck: d })),
+      small("LOAD", "Open a file on this deck", () => this.pickFile()),
+    );
 
-    this.root.append(head, this.overview, hot, body, tr);
+    this.root.append(head, this.overview, pads, body, tools, tr);
+  }
+
+  // ---------- performance pads ----------
+
+  setMode(m: PadMode) {
+    for (const i of this.heldRoll) this.padRelease(i);
+    this.mode = m;
+    this.modeBtn.textContent = MODE_LABEL[m];
+    this.root.dataset.mode = m;
+    this.padBtns.forEach((b, i) => {
+      b.classList.remove("set", "on");
+      if (m === "cues") {
+        b.textContent = String(i + 1);
+        b.style.setProperty("--hc", HOTCUE_COLORS[i]);
+      } else {
+        const c = m === "jump" ? "#4da3ff" : m === "roll" ? "#a77bff" : "#7ee07e";
+        b.style.setProperty("--hc", c);
+        b.textContent = m === "loop" ? beatsLabel(LOOP_SIZES[i]) : m === "roll" ? beatsLabel(ROLL_SIZES[i]) : (JUMP_SIZES[i] > 0 ? "+" : "−") + Math.abs(JUMP_SIZES[i]);
+        b.title =
+          m === "loop" ? `Auto loop ${b.textContent} beat${LOOP_SIZES[i] === 1 ? "" : "s"} (press again to exit)`
+          : m === "roll" ? `Loop roll ${b.textContent} beat while held; the track carries on underneath`
+          : `Jump ${b.textContent} beat${Math.abs(JUMP_SIZES[i]) === 1 ? "" : "s"}`;
+      }
+    });
+    this.update(this.snap);
+  }
+
+  padPress(i: number) {
+    const d = this.idx;
+    switch (this.mode) {
+      case "cues":
+        return this.hotCue(i);
+      case "loop":
+        return ctl({ t: "loopAuto", deck: d, beats: LOOP_SIZES[i] });
+      case "roll":
+        this.heldRoll.add(i);
+        return ctl({ t: "loopRoll", deck: d, beats: ROLL_SIZES[i], on: true });
+      case "jump":
+        return ctl({ t: "beatJump", deck: d, beats: JUMP_SIZES[i] });
+    }
+  }
+
+  padRelease(i: number) {
+    if (!this.heldRoll.delete(i)) return;
+    if (this.heldRoll.size) {
+      // Another roll pad is still held: switch back to it.
+      const j = [...this.heldRoll].pop()!;
+      ctl({ t: "loopRoll", deck: this.idx, beats: ROLL_SIZES[j], on: true });
+    } else {
+      ctl({ t: "loopRoll", deck: this.idx, beats: ROLL_SIZES[i], on: false });
+    }
   }
 
   hotCue(i: number) {
     ctl({ t: "hotCue", deck: this.idx, idx: i });
   }
+
+  // ---------- modes ----------
+
+  setQuantize(on: boolean) {
+    ctl({ t: "quantize", deck: this.idx, on });
+  }
+  setSlip(on: boolean) {
+    ctl({ t: "slip", deck: this.idx, on });
+  }
+  setKeylock(on: boolean) {
+    ctl({ t: "keyLock", deck: this.idx, on });
+  }
+  setKeyShift(semis: number) {
+    ctl({ t: "keyShift", deck: this.idx, semis: Math.max(-12, Math.min(12, semis)) });
+  }
+
+  // ---------- beat grid & key ----------
+
+  private setGrid(bpm: number, firstBeat: number) {
+    ctl({ t: "grid", deck: this.idx, bpm, beat: firstBeat });
+  }
+
+  /** Tap tempo on the BPM display: sets the grid tempo (at the track's own speed). */
+  private tap() {
+    if (!this.info) return;
+    const now = performance.now();
+    if (this.taps.length && now - this.taps[this.taps.length - 1] > 2000) this.taps = [];
+    this.taps.push(now);
+    if (this.taps.length > 8) this.taps.shift();
+    if (this.taps.length < 4) {
+      this.bpmEl.textContent = `TAP ${this.taps.length}`;
+      return;
+    }
+    const iv = (this.taps[this.taps.length - 1] - this.taps[0]) / (this.taps.length - 1);
+    const played = 60000 / iv; // tempo heard, including the pitch fader
+    const bpm = Math.round((played / Math.max(0.05, this.snap.rate)) * 100) / 100;
+    this.setGrid(bpm, this.snap.firstBeat);
+  }
+
+  /** Semitones the listener hears relative to the track's own key. */
+  heardShift() {
+    return this.snap.keyShift + (this.snap.keylock ? 0 : 12 * Math.log2(Math.max(0.05, this.snap.rate)));
+  }
+
+  private matchKey() {
+    const o = this.other;
+    if (!this.info || this.info.key < 0 || !o?.info || o.info.key < 0) {
+      toast("Both decks need a track with a detected key.");
+      return;
+    }
+    // Compare as relative-major pitch classes so e.g. Am and C count as a match.
+    const maj = (k: number) => (k >= 12 ? (k - 12 + 3) % 12 : k);
+    // With key lock on, what we hear is simply our key + our shift.
+    let shift = Math.round(maj(o.info.key) + o.heardShift() - maj(this.info.key)) % 12;
+    if (shift > 6) shift -= 12;
+    if (shift < -6) shift += 12;
+    if (!this.snap.keylock) this.setKeylock(true);
+    this.setKeyShift(shift);
+    toast(shift ? `Deck ${this.idx === 0 ? "A" : "B"} shifted ${shift > 0 ? "+" : ""}${shift} semitone${Math.abs(shift) === 1 ? "" : "s"} to match` : "Keys already match");
+  }
+
+  private async gridMenu(e: MouseEvent) {
+    if (!this.info) return;
+    const s = this.snap;
+    const beat = this.beatSec;
+    const items: MenuItem[] = [
+      { label: "Set beat 1 here", action: () => this.setGrid(s.bpm, s.pos) },
+      { label: "Move grid earlier (−10 ms)", action: () => this.setGrid(s.bpm, s.firstBeat - 0.01) },
+      { label: "Move grid later (+10 ms)", action: () => this.setGrid(s.bpm, s.firstBeat + 0.01) },
+      ...(beat ? [{ label: "Move grid by half a beat", action: () => this.setGrid(s.bpm, s.firstBeat + beat / 2) }] : []),
+      "-",
+      { label: `Double BPM (${(s.bpm * 2).toFixed(1)})`, action: () => this.setGrid(s.bpm * 2, s.firstBeat) },
+      { label: `Halve BPM (${(s.bpm / 2).toFixed(1)})`, action: () => this.setGrid(s.bpm / 2, s.firstBeat) },
+      {
+        label: "Type the BPM…",
+        action: async () => {
+          const v = Number((await promptText("Track BPM (at 0% pitch)", s.bpm.toFixed(2), "Set"))?.replace(",", "."));
+          if (v > 20 && v < 400) this.setGrid(v, s.firstBeat);
+          else if (v) toast("BPM must be between 20 and 400");
+        },
+      },
+      { label: "Tap tempo: click the BPM number in time", action: () => toast("Click the BPM number at the top of the deck 4+ times in time with the beat") },
+      { label: "Reset to the detected grid", action: () => this.setGrid(this.info!.bpm, this.info!.first_beat) },
+      "-",
+      { label: "Key +1 semitone", action: () => this.setKeyShift(s.keyShift + 1) },
+      { label: "Key −1 semitone", action: () => this.setKeyShift(s.keyShift - 1) },
+      { label: "Match key to the other deck", action: () => this.matchKey() },
+      ...(s.keyShift ? [{ label: "Reset key", action: () => this.setKeyShift(0) }] : []),
+    ];
+    const r = (e.currentTarget as HTMLElement | null)?.getBoundingClientRect();
+    showMenu(r ? r.left : e.clientX, r ? r.bottom + 2 : e.clientY, items);
+  }
+
+  // ---------- transport ----------
 
   nudge(sign: number) {
     ctl({ t: "nudge", deck: this.idx, v: (sign * settings.nudge) / 100 });
@@ -174,6 +396,12 @@ export class Deck {
   setRange(r: number) {
     this.range = r;
     this.rangeSel.value = String(r);
+    this.sendRate();
+  }
+
+  /** Pitch fader position −1..1 (for MIDI). */
+  setPitch(v: number) {
+    this.pitch.value = String(Math.max(-1, Math.min(1, v)));
     this.sendRate();
   }
 
@@ -194,9 +422,9 @@ export class Deck {
     const name = this.idx === 0 ? "A" : "B";
     if (this.snap.playing && settings.loadLock) {
       toast(`Deck ${name} is playing. Pause it first (or turn off load protection in Settings → Decks).`);
-      return;
+      return false;
     }
-    if (this.loading) return;
+    if (this.loading) return false;
     this.loading = true;
     this.titleEl.textContent = "Loading…";
     this.artistEl.textContent = path.split(/[\\/]/).pop() ?? "";
@@ -206,13 +434,16 @@ export class Deck {
       this.path = path;
       this.wf = await trackWaveform(this.idx);
       this.overviewImg = null;
+      this.taps = [];
       this.titleEl.textContent = info.title;
       this.artistEl.textContent = info.artist || "Unknown artist";
       this.onLoaded(path, info);
+      return true;
     } catch (e) {
       this.titleEl.textContent = this.info?.title ?? "No track loaded";
       this.artistEl.textContent = this.info?.artist ?? "";
       toast(String(e));
+      return false;
     } finally {
       this.loading = false;
     }
@@ -230,16 +461,43 @@ export class Deck {
     const sign = pct >= 0 ? "+" : "";
     this.pitchVal.textContent = `${sign}${pct.toFixed(2)}%`;
     this.tempoEl.textContent = `${sign}${pct.toFixed(2)}%`;
-    s.hotcues.forEach((h, i) => {
-      const b = this.hotBtns[i];
-      if (!b) return;
-      b.classList.toggle("set", h !== null);
-      b.title = h !== null ? `Hot cue ${i + 1} at ${fmtTime(h)} (right-click to clear)` : `Hot cue ${i + 1}: click to set`;
+
+    // Pads.
+    const loopBeats = s.loopActive && s.loopIn !== null && s.loopOut !== null && this.beatSec ? (s.loopOut - s.loopIn) / this.beatSec : 0;
+    this.padBtns.forEach((b, i) => {
+      if (this.mode === "cues") {
+        const h = s.hotcues[i] ?? null;
+        b.classList.toggle("set", h !== null);
+        b.title = h !== null ? `Hot cue ${i + 1} at ${fmtTime(h)} (right-click to clear)` : `Hot cue ${i + 1}: click to set`;
+      } else if (this.mode === "loop") {
+        b.classList.toggle("on", loopBeats > 0 && Math.abs(loopBeats - LOOP_SIZES[i]) < 0.01);
+      } else if (this.mode === "roll") {
+        b.classList.toggle("on", this.heldRoll.has(i));
+      }
     });
+
+    // Tools.
+    const t = this.tools;
+    t.reloop.classList.toggle("on", s.loopActive);
+    t.in.classList.toggle("set", s.loopIn !== null);
+    t.out.classList.toggle("set", s.loopOut !== null);
+    t.q.classList.toggle("on", s.quantize);
+    t.slip.classList.toggle("on", s.slip);
+    t.keylock.classList.toggle("on", s.keylock);
+    t.slip.classList.toggle("engaged", s.slipPos !== null);
+
     if (this.info) {
-      this.bpmEl.textContent = this.info.bpm > 0 ? (this.info.bpm * s.rate).toFixed(1) : "--.-";
+      const bpm = s.bpm > 0 ? s.bpm : this.info.bpm;
+      if (!this.taps.length || performance.now() - this.taps[this.taps.length - 1] > 2000) {
+        this.bpmEl.textContent = bpm > 0 ? (bpm * s.rate).toFixed(1) : "--.-";
+      }
       this.timeEl.textContent =
         settings.timeMode === "elapsed" ? fmtTime(s.pos) : "-" + fmtTime(this.info.duration - s.pos);
+      const shift = this.heardShift();
+      const k = keyName(this.info.key, shift);
+      const off = Math.round(shift);
+      this.keyEl.textContent = k ? `${k.name} · ${k.camelot}${off ? ` (${off > 0 ? "+" : ""}${off})` : ""}` : "";
+      this.keyEl.classList.toggle("shifted", off !== 0);
     }
   }
 
@@ -276,14 +534,26 @@ export class Deck {
       g.fillText("No track", 24 * dpr, 16 * dpr);
       return;
     }
-    const span = settings.waveZoom * Math.max(0.1, this.snap.rate);
+    const s = this.snap;
+    const span = settings.waveZoom * Math.max(0.1, s.rate);
     const secPerPx = span / W;
     const binsPerSec = info.sample_rate / info.waveform_bin;
     const nBins = wf.length / 4;
     const mid = H / 2;
     const scale = (H / 2 - 2) / 255;
-    const start = this.snap.pos - span / 2;
+    const start = s.pos - span / 2;
     const xOf = (t: number) => (t - start) / secPerPx;
+
+    // Loop region behind the waveform.
+    if (s.loopIn !== null) {
+      const x0 = xOf(s.loopIn);
+      const x1 = s.loopOut !== null ? xOf(s.loopOut) : x0 + 2 * dpr;
+      g.fillStyle = s.loopActive ? "rgba(126,224,126,0.22)" : "rgba(126,224,126,0.08)";
+      g.fillRect(x0, 0, x1 - x0, H);
+      g.fillStyle = "#7ee07e";
+      g.fillRect(x0, 0, 2 * dpr, H);
+      if (s.loopOut !== null) g.fillRect(x1 - 2 * dpr, 0, 2 * dpr, H);
+    }
 
     const layers: [number, string][] = [
       [1, color.low],
@@ -308,11 +578,11 @@ export class Deck {
       g.fill();
     }
 
-    // Beat grid: every beat faint, every 4th (bar) brighter.
-    if (settings.showGrid && info.bpm > 0) {
-      const beat = 60 / info.bpm;
-      let k = Math.ceil((start - info.first_beat) / beat);
-      for (let t = info.first_beat + k * beat; t < start + span; t += beat, k++) {
+    // Beat grid (the deck's own, including corrections): every beat faint, every bar brighter.
+    if (settings.showGrid && s.bpm > 0) {
+      const beat = 60 / s.bpm;
+      let k = Math.ceil((start - s.firstBeat) / beat);
+      for (let t = s.firstBeat + k * beat; t < start + span; t += beat, k++) {
         const x = Math.round(xOf(t));
         g.fillStyle = k % 4 === 0 ? "rgba(255,255,255,0.55)" : "rgba(255,255,255,0.18)";
         g.fillRect(x, 0, 1, k % 4 === 0 ? H : H * 0.15);
@@ -320,7 +590,7 @@ export class Deck {
     }
     // Hot cue flags.
     g.font = `700 ${10 * dpr}px Segoe UI, sans-serif`;
-    this.snap.hotcues.forEach((h, i) => {
+    s.hotcues.forEach((h, i) => {
       if (h === null) return;
       const x = xOf(h);
       if (x < -20 || x > W) return;
@@ -331,7 +601,7 @@ export class Deck {
       g.fillText(String(i + 1), x + 3.5 * dpr, H - 3 * dpr);
     });
     // Cue marker.
-    const cx = xOf(this.snap.cue);
+    const cx = xOf(s.cue);
     if (cx >= 0 && cx < W) {
       g.fillStyle = "#ffd23f";
       g.beginPath();
@@ -339,6 +609,18 @@ export class Deck {
       g.lineTo(cx + 6 * dpr, 0);
       g.lineTo(cx, 8 * dpr);
       g.fill();
+    }
+    // Slip ghost: where the track will continue from.
+    if (s.slipPos !== null) {
+      const x = xOf(s.slipPos);
+      g.strokeStyle = "rgba(255,255,255,0.8)";
+      g.setLineDash([4 * dpr, 4 * dpr]);
+      g.lineWidth = dpr;
+      g.beginPath();
+      g.moveTo(x, 0);
+      g.lineTo(x, H);
+      g.stroke();
+      g.setLineDash([]);
     }
   }
 
@@ -352,17 +634,22 @@ export class Deck {
     if (!this.info || !this.wf) return;
     if (!this.overviewImg || resized) this.overviewImg = this.renderOverview(W, H);
     g.drawImage(this.overviewImg, 0, 0);
+    const s = this.snap;
     const dur = this.info.duration;
-    const x = (this.snap.pos / dur) * W;
+    const x = (s.pos / dur) * W;
     g.fillStyle = "rgba(0,0,0,0.45)";
     g.fillRect(0, 0, x, H); // played part dimmed
-    this.snap.hotcues.forEach((h, i) => {
+    if (s.loopIn !== null && s.loopOut !== null) {
+      g.fillStyle = s.loopActive ? "rgba(126,224,126,0.5)" : "rgba(126,224,126,0.2)";
+      g.fillRect((s.loopIn / dur) * W, 0, Math.max(2, ((s.loopOut - s.loopIn) / dur) * W), H);
+    }
+    s.hotcues.forEach((h, i) => {
       if (h === null) return;
       g.fillStyle = HOTCUE_COLORS[i];
       g.fillRect((h / dur) * W - 1, 0, 3, H * 0.4);
     });
     g.fillStyle = "#ffd23f";
-    g.fillRect((this.snap.cue / dur) * W, 0, 2, H);
+    g.fillRect((s.cue / dur) * W, 0, 2, H);
     g.fillStyle = "#fff";
     g.fillRect(x - 1, 0, 2, H);
   }

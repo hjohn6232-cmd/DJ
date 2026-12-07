@@ -9,6 +9,9 @@ export interface TrackInfo {
   first_beat: number;
   sample_rate: number;
   waveform_bin: number;
+  /** 0..11 major (C..B), 12..23 minor, -1 unknown. */
+  key: number;
+  gain_db: number;
 }
 export interface DeckSnap {
   pos: number;
@@ -19,11 +22,25 @@ export interface DeckSnap {
   sync: boolean;
   level: number;
   hotcues: (number | null)[];
+  bpm: number;
+  firstBeat: number;
+  loopIn: number | null;
+  loopOut: number | null;
+  loopActive: boolean;
+  slip: boolean;
+  slipPos: number | null;
+  quantize: boolean;
+  keylock: boolean;
+  keyShift: number;
 }
 export interface Snapshot {
   decks: [DeckSnap, DeckSnap];
   master: [number, number];
   pads: number;
+  /** Seconds recorded, while recording. */
+  rec: number | null;
+  /** Audio thread load 0..1. */
+  dsp: number;
 }
 export interface DeviceInfo {
   name: string;
@@ -48,6 +65,7 @@ export type Ctl = { t: string; [k: string]: unknown };
 const STICKY = new Set([
   "rate", "gain", "eq", "filter", "fader", "pfl", "xfader", "xfCurve", "xfReverse",
   "master", "phones", "cueMix", "cueRouting", "padVolume", "padMode", "padsVolume", "motor", "hotCuePlays",
+  "quantize", "slip", "keyLock", "keyShift", "fxKind", "fxOn", "fxAmount", "fxBeats",
 ]);
 const sticky = new Map<string, Ctl>();
 
@@ -66,12 +84,28 @@ export const loadTrack = (deck: number, path: string) => invoke<TrackInfo>("load
 export const trackWaveform = async (deck: number) =>
   new Uint8Array(await invoke<ArrayBuffer>("track_waveform", { deck }));
 export const padLoad = (pad: number, path: string | null) => invoke<PadInfo | null>("pad_load", { pad, path });
+export const startRecording = (name: string) => invoke<string>("start_recording", { name });
+export const stopRecording = () => invoke<string>("stop_recording");
+export const openFolder = (path: string | null = null) => invoke("open_folder", { path });
+export const midiInputs = () => invoke<string[]>("midi_inputs");
+export const midiOpen = (names: string[]) => invoke<string[]>("midi_open", { names });
+export const takeCrashLog = () => invoke<string | null>("take_crash_log");
 export const poll = () => invoke<Snapshot | null>("poll");
 
-export function toast(msg: string) {
+const NOTES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+/** Key name and Camelot code, transposed by `semis` (rounded). */
+export function keyName(key: number, semis = 0): { name: string; camelot: string } | null {
+  if (key < 0) return null;
+  const minor = key >= 12;
+  const pc = (((key % 12) + Math.round(semis)) % 12 + 12) % 12;
+  const num = ((minor ? 7 * pc + 5 : 7 * pc + 8) % 12) || 12;
+  return { name: NOTES[pc] + (minor ? "m" : ""), camelot: `${num}${minor ? "A" : "B"}` };
+}
+
+export function toast(msg: string, ms = 3500) {
   const el = document.createElement("div");
   el.className = "toast";
   el.textContent = msg;
   document.body.append(el);
-  setTimeout(() => el.remove(), 3500);
+  setTimeout(() => el.remove(), ms);
 }

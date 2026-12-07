@@ -14,7 +14,7 @@
   --bottom-scale: 1;
   --wave-h: clamp(70px, calc(17vh * var(--wave-scale)), 260px);
   --bottom-h: clamp(150px, calc(30vh * var(--bottom-scale)), 420px);
-  --k: clamp(22px, 4.1vh, 36px);
+  --k: clamp(20px, 3.4vh, 34px);
   --pad-h: clamp(30px, 5vh, 48px);
   font-family: "Segoe UI", system-ui, sans-serif;
   font-size: 13px;
@@ -61,7 +61,7 @@ kbd { background: var(--panel-2); border: 1px solid var(--line); border-radius: 
 .console { display: grid; grid-template-columns: 1fr 330px 1fr; gap: 8px; padding: 8px; min-height: 0; }
 .deck, .mixer { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px; min-height: 0; }
 
-.deck { display: grid; grid-template-rows: auto clamp(20px, 3.4vh, 34px) auto minmax(0, 1fr) auto; gap: clamp(4px, 1vh, 8px); --c: var(--a); }
+.deck { display: grid; grid-template-rows: auto clamp(20px, 3.4vh, 34px) auto minmax(0, 1fr) auto auto; gap: clamp(4px, 1vh, 8px); --c: var(--a); }
 #deck-1 { --c: var(--b); }
 .deck-head { display: flex; gap: 10px; align-items: center; }
 .deck-letter { width: 26px; height: 26px; border-radius: 6px; background: var(--c); color: #000; display: grid; place-items: center; font-weight: 800; }
@@ -100,9 +100,9 @@ input.vert.up { direction: rtl; }
 /* ---------- mixer ---------- */
 .mixer { display: grid; grid-template-rows: minmax(0, 1fr) auto; gap: 8px; }
 .strips { display: grid; grid-template-columns: 1fr 54px 1fr; gap: 6px; min-height: 0; }
-.strip { display: flex; flex-direction: column; align-items: center; gap: clamp(1px, 0.5vh, 6px); min-height: 0; overflow: hidden; }
+.strip { display: flex; flex-direction: column; align-items: center; gap: clamp(0px, 0.3vh, 4px); min-height: 0; overflow: hidden; }
 .strip .lbl { color: var(--dim); font-size: 10px; letter-spacing: .5px; }
-.strip .fader-row { flex: 1; display: flex; gap: 6px; min-height: 48px; align-items: stretch; padding-top: 2px; }
+.strip .fader-row { flex: 1 0 clamp(60px, 12vh, 160px); display: flex; gap: 6px; min-height: 60px; align-items: stretch; padding-top: 2px; }
 .strip .cue-btn { padding: 2px 10px; font-size: 11px; }
 .strip .cue-btn.on { background: #ffd23f; color: #000; }
 .master-col { display: flex; flex-direction: column; align-items: center; gap: clamp(4px, 1.4vh, 14px); justify-content: flex-start; padding-top: 4px; }
@@ -147,7 +147,11 @@ button.win:hover { background: #2a3140; color: var(--text); }
 button.win.close:hover { background: #c42b1c; color: #fff; }
 
 /* ---------- hot cues ---------- */
-.hotcues { display: grid; grid-template-columns: repeat(8, 1fr); gap: 4px; }
+.hotcues { display: grid; grid-template-columns: 52px repeat(8, 1fr); gap: 4px; }
+.padmode { font-size: 10px; font-weight: 800; padding: 0; letter-spacing: .5px; color: var(--c); border-color: var(--c); }
+.hc.on { background: var(--hc); border-color: var(--hc); color: #000; }
+.deck:not([data-mode=cues]) .hc { color: var(--hc); border-color: color-mix(in srgb, var(--hc) 45%, #2a303c); }
+.deck:not([data-mode=cues]) .hc.on { color: #000; }
 .hc { padding: clamp(1px, 0.5vh, 5px) 0; font-size: 11px; font-weight: 700; color: var(--dim); border-color: #2a303c; }
 .hc.set { background: var(--hc); border-color: var(--hc); color: #000; }
 .hc:active { filter: brightness(1.3); }
@@ -259,3 +263,49 @@ dialog.prompt input.text { width: 100%; }
   .transport button { padding: 4px 8px; }
   .hotcues { gap: 3px; }
 }
+
+/* ---------- deck tools (loops, modes, grid) ---------- */
+.tools { display: flex; gap: 4px; align-items: center; }
+.tools .tool { flex: 1; min-width: 0; padding: clamp(1px, 0.4vh, 4px) 4px; font-size: 11px; font-weight: 700; color: var(--dim); white-space: nowrap; }
+.tools .tool[title^="Beat grid"] { flex: 1.6; }
+.tools .tool.on { background: var(--c); border-color: var(--c); color: #000; }
+.tools .tool.set { color: #7ee07e; border-color: #3c6a3c; }
+.tools .tool.engaged { box-shadow: 0 0 0 2px #fff6 inset; }
+.tools .sep { width: 6px; flex: none; }
+.transport .small { min-width: 0; font-size: 11px; }
+.bpm-row { display: flex; gap: 8px; align-items: baseline; justify-content: flex-end; }
+.deck-stats .bpm { cursor: pointer; user-select: none; }
+.deck-stats .key { font-size: 12px; color: var(--dim); font-weight: 600; }
+.deck-stats .key.shifted { color: #ffd23f; }
+
+/* ---------- mixer FX ---------- */
+.fx-row { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.fx { display: flex; align-items: center; gap: 3px; min-width: 0; }
+.fx select { min-width: 0; flex: 1; background: var(--panel-2); color: var(--text); border: 1px solid var(--line); border-radius: 4px; font-size: 10px; padding: 1px 0; }
+.fx select + select { flex: 0 0 38px; }
+.fx .knob-wrap span { display: none; }
+.fx .fx-on { padding: 2px 5px; font-size: 10px; font-weight: 700; }
+.fx .fx-on.on { background: var(--c); border-color: var(--c); color: #000; }
+
+/* ---------- topbar: recording + load ---------- */
+.rec-box { display: flex; align-items: center; gap: 4px; }
+button.rec { font-weight: 700; font-size: 12px; padding: 3px 10px; }
+button.rec.on { background: var(--hot); border-color: var(--hot); color: #000; animation: recblink 1s steps(2) infinite; }
+@keyframes recblink { 50% { filter: brightness(0.75); } }
+.rec-time { font-variant-numeric: tabular-nums; font-size: 12px; color: var(--hot); min-width: 34px; }
+.dsp { font-size: 11px; color: var(--dim); font-variant-numeric: tabular-nums; min-width: 54px; }
+.dsp.hot { color: var(--hot); font-weight: 700; }
+
+/* ---------- library key column ---------- */
+.c-key { width: 40px; font-variant-numeric: tabular-nums; color: var(--dim); }
+
+/* ---------- controller settings ---------- */
+.midi-panel { padding-top: 6px; }
+.midi-port-list { display: flex; flex-direction: column; gap: 4px; align-items: flex-end; }
+dialog label.midi-port { display: flex; flex-direction: row; align-items: center; gap: 6px; margin: 0; color: var(--text); }
+.midi-head { display: flex; gap: 8px; align-items: center; padding: 10px 0 6px; }
+.midi-head .hint { flex: 1; }
+.midi-group { font-size: 11px; font-weight: 700; color: var(--dim); letter-spacing: .5px; text-transform: uppercase; padding: 10px 0 4px; }
+.midi-row { display: grid; grid-template-columns: 1fr 150px 72px; gap: 8px; align-items: center; padding: 3px 0; border-bottom: 1px solid var(--line); font-size: 12px; }
+.midi-src { color: var(--dim); font-variant-numeric: tabular-nums; font-size: 11px; }
+.midi-row button.on { color: #ffd23f; border-color: #ffd23f; }

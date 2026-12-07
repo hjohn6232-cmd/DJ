@@ -11,6 +11,12 @@
     <header class="topbar">
       <div class="brand">Open<span>Deck</span></div>
       <div class="status" id="audio-status">Starting audio…</div>
+      <div class="rec-box">
+        <button class="ghost rec" id="btn-rec" title="Record the master output to a WAV file in MusicOpenDeck Recordings">● REC</button>
+        <span class="rec-time" id="rec-time"></span>
+        <button class="ghost small" id="btn-recdir" title="Open the recordings folder">📁</button>
+      </div>
+      <span class="dsp" id="dsp" title="Audio processing load. Above 70% you may hear clicks: close other apps or turn off key lock.">DSP 0%</span>
       <div class="master-meter" title="Master level"><div class="meter h" id="vu-ml"></div><div class="meter h" id="vu-mr"></div></div>
       <button class="ghost" id="btn-help" title="Keyboard shortcuts">?</button>
       <button class="ghost" id="btn-settings" title="Settings">⚙ Settings</button>
@@ -72,11 +78,15 @@
           <tr><td>Nudge − / +</td><td><kbd>A</kbd> <kbd>S</kbd></td><td><kbd>K</kbd> <kbd>L</kbd></td></tr>
           <tr><td>Headphone cue</td><td><kbd>Z</kbd></td><td><kbd>M</kbd></td></tr>
           <tr><td>Hot cues 1–4</td><td><kbd>F1</kbd>–<kbd>F4</kbd></td><td><kbd>F5</kbd>–<kbd>F8</kbd></td></tr>
+          <tr><td>Auto loop 4 beats / exit</td><td><kbd>R</kbd></td><td><kbd>U</kbd></td></tr>
+          <tr><td>Beat jump −4 / +4</td><td><kbd>D</kbd> <kbd>F</kbd></td><td><kbd>H</kbd> <kbd>J</kbd></td></tr>
+          <tr><td>FX on / off</td><td><kbd>C</kbd></td><td><kbd>N</kbd></td></tr>
           <tr><td>Crossfader left / centre / right</td><td colspan="2"><kbd>←</kbd> <kbd>↓</kbd> <kbd>→</kbd></td></tr>
           <tr><td>Soundboard pads 1–8 / 9–16</td><td colspan="2"><kbd>1</kbd>–<kbd>8</kbd> / <kbd>Shift</kbd>+<kbd>1</kbd>–<kbd>8</kbd></td></tr>
           <tr><td>Load selected track to deck A / B</td><td colspan="2"><kbd>Shift</kbd>+<kbd>←</kbd> / <kbd>Shift</kbd>+<kbd>→</kbd></td></tr>
           <tr><td>Move selection in tracklist</td><td colspan="2"><kbd>Shift</kbd>+<kbd>↑</kbd> / <kbd>Shift</kbd>+<kbd>↓</kbd></td></tr>
         </table>
+        <p class="hint">Pads: click the mode button (CUES / LOOP / ROLL / JUMP) to switch what the 8 pads do. ROLL loops only while held and the track carries on underneath. Click the BPM number in time to tap the tempo; GRID ▾ fixes the beat grid, shifts or matches the key. SLIP makes scratches and loops return to where the track would have been. Q snaps cues, loops and jumps to the beat. ● REC saves the mix to MusicOpenDeck Recordings. Controllers: ⚙ Settings → Controller.</p>
         <p class="hint">Drag the platter to scratch. Click an empty hot cue to set it, right-click to clear it. Drop files or folders onto a deck, a pad or the tracklist. Double-click a knob or fader to reset it.</p>
         <menu><button class="ghost">Close</button></menu>
       </form>

@@ -3,7 +3,7 @@
 /// Source frames per waveform bin.
 pub const BIN: usize = 128;
 
-#[derive(Default, Clone)]
+#[derive(Clone)]
 pub struct Analysis {
     /// 4 bytes per bin: overall peak, low, mid, high (0..255).
     pub waveform: Vec<u8>,
@@ -11,6 +11,16 @@ pub struct Analysis {
     pub bpm: f64,
     /// Position of the first downbeat-ish beat, in seconds.
     pub first_beat: f64,
+    /// Musical key: 0..11 = C..B major, 12..23 = C..B minor, -1 = unknown.
+    pub key: i8,
+    /// Gain that brings the track to a common loudness (auto-gain), in dB.
+    pub gain_db: f32,
+}
+
+impl Default for Analysis {
+    fn default() -> Self {
+        Self { waveform: Vec::new(), bpm: 0.0, first_beat: 0.0, key: -1, gain_db: 0.0 }
+    }
 }
 
 pub fn analyze(samples: &[i16], sample_rate: u32) -> Analysis {
@@ -57,7 +67,31 @@ pub fn analyze(samples: &[i16], sample_rate: u32) -> Analysis {
     }
     let fps = sample_rate as f64 / BIN as f64;
     let (bpm, first_beat) = detect_tempo(&onset, fps).unwrap_or((0.0, 0.0));
-    Analysis { waveform, bpm, first_beat }
+    let key = crate::key::detect_key(samples, sample_rate);
+    let gain_db = loudness_gain(samples, sample_rate);
+    Analysis { waveform, bpm, first_beat, key, gain_db }
+}
+
+/// Target level for auto-gain: loud sections (95th percentile of 50 ms RMS) at about -11 dBFS.
+const TARGET_DB: f32 = -11.0;
+
+/// ReplayGain-style loudness: gain in dB that brings the track to [`TARGET_DB`].
+fn loudness_gain(samples: &[i16], sample_rate: u32) -> f32 {
+    let block = (sample_rate as usize / 20).max(1) * 2;
+    let mut rms: Vec<f32> = samples
+        .chunks(block)
+        .filter(|c| c.len() == block)
+        .map(|c| {
+            let s: f64 = c.iter().map(|&v| (v as f64 / 32768.0).powi(2)).sum();
+            (s / c.len() as f64).sqrt() as f32
+        })
+        .collect();
+    if rms.is_empty() {
+        return 0.0;
+    }
+    rms.sort_by(f32::total_cmp);
+    let loud = rms[(rms.len() as f32 * 0.95) as usize].max(1e-5);
+    (TARGET_DB - 20.0 * loud.log10()).clamp(-12.0, 12.0)
 }
 
 /// Returns (bpm, first beat in seconds).
