@@ -26,6 +26,8 @@ export interface TrackMeta {
   gainDb?: number;
   /** User-corrected beat grid, if it differs from the detected one. */
   grid?: { bpm: number; firstBeat: number } | null;
+  /** "import" keeps a key that came from rekordbox instead of our detection. */
+  keySource?: "import";
 }
 interface Playlist {
   id: string;
@@ -48,6 +50,26 @@ const camelotOrder = (k: number | undefined) => {
 const shownBpm = (t: TrackMeta) => t.grid?.bpm ?? t.bpm;
 
 const fileName = (p: string) => p.split(/[\\/]/).pop()?.replace(/\.[^.]+$/, "") ?? p;
+interface ImportResult {
+  tracks: { path: string; title: string; artist: string; bpm: number; tonality: string; first_beat: number | null; cue: number | null; hotcues: [number, number][] }[];
+  playlists: { name: string; paths: string[] }[];
+  missing: number;
+}
+
+const NOTE_PC: Record<string, number> = { C: 0, "C#": 1, Db: 1, D: 2, "D#": 3, Eb: 3, E: 4, F: 5, "F#": 6, Gb: 6, G: 7, "G#": 8, Ab: 8, A: 9, "A#": 10, Bb: 10, B: 11 };
+/** "Am", "F#", "Ebm", "8A" -> 0..11 major / 12..23 minor, or -1. */
+export function parseKey(s: string): number {
+  s = (s || "").trim();
+  const cam = /^(d{1,2})([AB])$/i.exec(s);
+  if (cam) {
+    for (let k = 0; k < 24; k++) if (keyName(k)?.camelot === `${Number(cam[1])}${cam[2].toUpperCase()}`) return k;
+    return -1;
+  }
+  const m = /^([A-G][#b]?)s*(m|min|minor)?$/.exec(s);
+  if (!m || NOTE_PC[m[1]] == null) return -1;
+  return NOTE_PC[m[1]] + (m[2] ? 12 : 0);
+}
+
 const newId = () => Math.random().toString(36).slice(2, 10);
 
 export class Library {
@@ -122,7 +144,18 @@ export class Library {
     addFiles.addEventListener("click", () => this.pickFiles(false));
     const addFolder = el("button", "small ghost", "+ Add folder");
     addFolder.addEventListener("click", () => this.pickFiles(true));
-    bar.append(this.titleEl, this.countEl, this.searchEl, addFiles, addFolder);
+    const imp = el("button", "small ghost", "Import ▾");
+    imp.title = "Bring in tracks, playlists, BPM grids and hot cues from other DJ apps";
+    imp.addEventListener("click", (e) => {
+      const r = imp.getBoundingClientRect();
+      showMenu(r.left, r.bottom + 2, [
+        { label: "rekordbox collection (XML)…", action: () => this.importFrom("rekordbox") },
+        { label: "Serato crates (Music\_Serato_)", action: () => this.importFrom("serato") },
+        { label: "Serato crates from another drive…", action: () => this.importFrom("serato-pick") },
+      ]);
+      e.stopPropagation();
+    });
+    bar.append(this.titleEl, this.countEl, this.searchEl, addFiles, addFolder, imp);
 
     const thead = el("thead");
     const hr = el("tr");
@@ -449,6 +482,67 @@ export class Library {
     if (announce) toast(n ? `Added to “${pl.name}”` : `Already in “${pl.name}”`);
   }
 
+  // ---------- import from rekordbox / Serato ----------
+
+  async importFrom(kind: "rekordbox" | "serato" | "serato-pick") {
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    let res: ImportResult;
+    try {
+      if (kind === "rekordbox") {
+        toast("In rekordbox: File → Export Collection in xml format, then pick that file.", 5000);
+        const f = await open({ filters: [{ name: "rekordbox XML", extensions: ["xml"] }] });
+        if (!f || Array.isArray(f)) return;
+        res = await invoke<ImportResult>("import_rekordbox", { path: f });
+      } else {
+        let dir: string | null = null;
+        if (kind === "serato-pick") {
+          const f = await open({ directory: true, title: "Pick the _Serato_ folder" });
+          if (!f || Array.isArray(f)) return;
+          dir = f;
+        }
+        res = await invoke<ImportResult>("import_serato", { dir });
+      }
+    } catch (e) {
+      toast(`Import failed: ${e}`, 6000);
+      return;
+    }
+    const src = kind === "rekordbox" ? "rekordbox" : "Serato";
+    let cues = 0;
+    for (const it of res.tracks) {
+      const t = this.ensureTrack(it.path);
+      if (it.title && !t.analyzed) t.title = it.title;
+      if (it.artist && !t.artist) t.artist = it.artist;
+      if (it.bpm > 0 && it.first_beat != null && !t.grid) t.grid = { bpm: it.bpm, firstBeat: it.first_beat };
+      const k = parseKey(it.tonality);
+      if (k >= 0) {
+        t.key = k;
+        t.keySource = "import";
+      }
+      if (it.cue != null && t.cue == null) t.cue = it.cue;
+      for (const [slot, sec] of it.hotcues) {
+        if (slot < HOTCUES && t.hotcues[slot] == null) {
+          t.hotcues[slot] = sec;
+          cues++;
+        }
+      }
+    }
+    for (const l of res.playlists) {
+      if (!l.paths.length) continue;
+      let pl = this.data.playlists.find((p) => p.name === l.name);
+      if (!pl) {
+        pl = { id: newId(), name: l.name, paths: [] };
+        this.data.playlists.push(pl);
+      }
+      for (const p of l.paths) if (!pl.paths.includes(p)) pl.paths.push(p);
+    }
+    this.save();
+    this.render();
+    const lists = res.playlists.filter((l) => l.paths.length).length;
+    let msg = `${src}: ${res.tracks.length} tracks, ${lists} tracklists` + (cues ? `, ${cues} hot cues` : "");
+    if (res.missing) msg += `. ${res.missing} files not found on this PC were skipped.`;
+    toast(msg, 7000);
+  }
+
   // ---------- background analysis ----------
 
   private enqueue(path: string) {
@@ -483,7 +577,7 @@ export class Library {
     t.artist = info.artist;
     t.bpm = info.bpm;
     t.firstBeat = info.first_beat;
-    t.key = info.key;
+    if (t.keySource !== "import" || t.key == null || t.key < 0) t.key = info.key;
     t.gainDb = info.gain_db;
     t.duration = info.duration;
     t.analyzed = true;

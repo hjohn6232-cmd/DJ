@@ -1,7 +1,7 @@
 // MIDI controllers: input ports, learnable mapping, a starting layout for
 // Pioneer DDJ / AlphaTheta controllers, jog wheels and dispatch to the UI.
 import { listen } from "@tauri-apps/api/event";
-import { ctl, midiInputs, midiOpen, toast } from "./api";
+import { ctl, midiInputs, midiOpen, midiSend, toast } from "./api";
 import type { Deck } from "./deck";
 import type { Library } from "./library";
 import type { Mixer } from "./mixer";
@@ -151,6 +151,54 @@ export async function initMidi(targets: Targets) {
   await listen<[number, number, number]>("midi", (e) => onMessage(...e.payload));
   await refreshPorts(true);
   addSettingsContent("Controller", panel);
+  setInterval(updateLeds, 60);
+}
+
+// ---------- LED feedback ----------
+// Pioneer-style controllers light a button when sent its own note with velocity 127.
+const ledSent = new Map<string, boolean>();
+
+function ledState(id: string): boolean | null {
+  const [name, ds] = id.split(":");
+  const deck = t.decks[Number(ds)];
+  if (!deck) return null;
+  const s = deck.snap;
+  const m = /^(pad|hotcue)(d)$/.exec(name);
+  if (m) {
+    const i = Number(m[2]);
+    if (m[1] === "hotcue" || deck.mode === "cues") return s.hotcues[i] != null;
+    return deck.mode === "jump" ? false : s.loopActive; // loop/roll pads light while a loop runs
+  }
+  switch (name) {
+    case "play": return s.playing || (!!deck.path && Math.floor(Date.now() / 500) % 2 === 0); // blinks when paused
+    case "cue": return !!deck.path && Math.abs(s.pos - s.cue) < 0.05;
+    case "sync": return s.sync;
+    case "quantize": return s.quantize;
+    case "slip": return s.slip;
+    case "keylock": return s.keylock;
+    case "reloop": case "loop4": case "loopIn": case "loopOut": return s.loopActive;
+    case "modeCues": return deck.mode === "cues";
+    case "modeLoop": return deck.mode === "loop";
+    case "modeRoll": return deck.mode === "roll";
+    case "modeJump": return deck.mode === "jump";
+    case "fxOn": return t.mixer.isFx(Number(ds));
+    case "pfl": return t.mixer.isPfl(Number(ds));
+  }
+  return null;
+}
+
+function updateLeds() {
+  if (!opened.length) return;
+  const out: [number, number, number][] = [];
+  for (const [key, id] of Object.entries(data.map)) {
+    const [st, d1] = key.split(":").map(Number);
+    if ((st & 0xf0) !== 0x90) continue; // only note buttons have LEDs
+    const on = ledState(id);
+    if (on == null || ledSent.get(key) === on) continue;
+    ledSent.set(key, on);
+    out.push([st, d1, on ? 127 : 0]);
+  }
+  if (out.length) midiSend(out).catch(() => {});
 }
 
 async function refreshPorts(auto: boolean) {
@@ -164,6 +212,7 @@ async function refreshPorts(auto: boolean) {
   if (auto && !data.ports.length) want = available.filter((p) => /DDJ|FLX|Pioneer|AlphaTheta|DJ/i.test(p));
   try {
     opened = await midiOpen(want);
+    ledSent.clear(); // re-send every LED to the freshly opened ports
     if (auto && opened.length) toast(`Controller connected: ${opened.join(", ")}`);
   } catch (e) {
     opened = [];

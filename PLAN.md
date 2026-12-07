@@ -93,3 +93,28 @@ Done:
 - Soundboard presets: select / new / save as / rename / delete; pad edits save into the current preset
 - Settings dialog (Audio, Decks, Mixer, Display): output device, headphone routing, default pitch range, nudge amount, hot cue auto-play, load protection, time display, scratch sensitivity, vinyl start / brake time, crossfader curve, EQ kill, UI size, tabs vs side-by-side bottom panel, panel and waveform height, waveform zoom, beat grid, key hints, deck colours
 - Data lives in `%APPDATA%\com.opendeck.app\` as JSON (settings, library, soundboard)
+
+### 2026-12-07: Phases 1–3 feature-complete (pending hardware tests)
+Done:
+- **Performance:** pad modes (hot cues / auto loop / loop roll / beat jump), loop in/out/reloop/½/×2, quantize, slip mode with ghost playhead, brake and spin-back, tap tempo
+- **Key:** key detection (shown as name + Camelot), key lock (WSOLA time-stretch), key shift ±semitones, "match key" to the other deck, Camelot-sorted Key column
+- **Beat grid editing:** set beat 1, shift ±10 ms / ½ beat, ×2 / ÷2, type a BPM, reset; edited grids are saved per track
+- **FX:** echo, reverb, filter, flanger, bitcrush per deck, beat-synced time, amount, on/off
+- **Auto-gain:** loudness analysis sets TRIM on load
+- **Recording:** master to 16-bit WAV in `Music\OpenDeck Recordings`, never overwrites, survives disk-full errors
+- **Low latency:** WASAPI **exclusive mode** (Settings → Audio). Measured about 3 ms buffer at 48 kHz on the dev laptop (shared mode is about 10 ms). Falls back to shared mode automatically if the device is busy.
+- **Controllers:** MIDI input, MIDI learn for every deck/mixer/soundboard action, a DDJ starting layout, jog touch = scratch / edge = nudge, 14-bit faders, **LED feedback** (play, cue, sync, pads, loop, FX, PFL, modes) sent to the matching MIDI output
+- **Import:** rekordbox collection XML (tracks, BPM grid, key, memory cue, 8 hot cues, playlists with folders) and Serato crates (tracks + crates; cues stay in Serato's file tags and are not read yet)
+- **Robustness:** crash log + "restore decks" after a crash, session autosave every 5 s
+- **Perf test:** worst case (2 decks key-locked at +6 %, echo + reverb, loop, soundboard, recording) uses about 1.3 % of the audio time budget on the dev laptop (`cargo test -p opendeck-engine --release perf -- --ignored`)
+- **Installer:** MSI + NSIS setup via `npm run tauri build`
+
+Not done / honest gaps:
+- **FLX2 mapping is untested**: no hardware yet. The DDJ layout follows the DDJ-400/FLX4 numbering; expect to fix it with MIDI learn on day one with the controller.
+- Recording is WAV only (no MP3 encoder bundled, to keep the app small and GPL-clean).
+- The library is stored as JSON, not SQLite. That's fine up to about 20k tracks; switch if it gets slow.
+- Serato hot cues (stored inside the audio file tags) are not imported.
+
+## 7. Phase 4 — ideas queued (not scheduled)
+- **Stems** (requested): per-deck vocals / drums / bass / melody mute and faders. To stay usable on a 4 GB i3 laptop, separate offline in the background (ONNX Demucs-class model), cache the 4 stems per track to disk, then play them in sync in the engine. Expect a few minutes per track on an i3.
+- See the README "Ideas" list for the other smart features.

@@ -53,6 +53,8 @@ export interface AudioStatus {
   sample_rate: number;
   channels: number;
   buffer_ms: number;
+  exclusive: boolean;
+  note: string | null;
 }
 export interface PadInfo {
   name: string;
@@ -79,7 +81,8 @@ export async function resendSticky() {
 }
 
 export const listDevices = () => invoke<DeviceInfo[]>("list_audio_devices");
-export const startAudio = (device: string | null) => invoke<AudioStatus>("start_audio", { device });
+export const midiSend = (msgs: [number, number, number][]) => invoke<void>("midi_send", { msgs });
+export const startAudio = (device: string | null, exclusive = false) => invoke<AudioStatus>("start_audio", { device, exclusive });
 export const loadTrack = (deck: number, path: string) => invoke<TrackInfo>("load_track", { deck, path });
 export const trackWaveform = async (deck: number) =>
   new Uint8Array(await invoke<ArrayBuffer>("track_waveform", { deck }));

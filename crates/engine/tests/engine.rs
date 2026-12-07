@@ -39,3 +39,39 @@ fn detects_fractional_tempo() {
     let a = analyze_samples(&click_track(122.5, 90.0, 0.0, 48000), 48000);
     assert!((a.bpm - 122.5).abs() < 0.05, "got {}", a.bpm);
 }
+
+/// Needs a real audio output: `cargo test -p opendeck-engine --test engine records -- --ignored`.
+#[test]
+#[ignore]
+fn records_master_output_to_wav() {
+    let mut e = opendeck_engine::start(None, false).expect("audio device");
+    let path = std::env::temp_dir().join("opendeck-rec-test.wav");
+    let _ = std::fs::remove_file(&path);
+    e.start_recording(path.clone()).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1000));
+    let snap = e.shared.snapshot();
+    assert!(snap.rec.is_some_and(|s| s > 0.5), "recording clock should run: {:?}", snap.rec);
+    let out = e.stop_recording().unwrap();
+    let r = hound::WavReader::open(&out).unwrap();
+    let secs = r.duration() as f64 / r.spec().sample_rate as f64;
+    assert_eq!(r.spec().channels, 2);
+    assert!((0.8..1.5).contains(&secs), "recorded {secs} s");
+    println!("recorded {secs:.2} s at {} Hz", r.spec().sample_rate);
+}
+
+/// Needs a real audio output. Exclusive mode, or a clean fall back to shared mode
+/// when another app holds the device.
+#[test]
+#[ignore]
+fn exclusive_mode_runs_or_falls_back() {
+    let mut e = opendeck_engine::start(None, true).expect("audio device");
+    println!("exclusive={} buffer={:.2} ms rate={} note={:?}",
+        e.status.exclusive, e.status.buffer_ms, e.status.sample_rate, e.status.note);
+    let path = std::env::temp_dir().join("opendeck-excl-test.wav");
+    let _ = std::fs::remove_file(&path);
+    e.start_recording(path).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(800));
+    let snap = e.shared.snapshot();
+    assert!(snap.rec.is_some_and(|s| s > 0.4), "audio loop should run: {:?}", snap.rec);
+    e.stop_recording().unwrap();
+}

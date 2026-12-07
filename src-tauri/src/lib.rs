@@ -1,5 +1,7 @@
 //! OpenDeck desktop app: bridges the UI (WebView) to the Rust audio engine.
 
+mod import;
+
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -17,6 +19,8 @@ struct AppState {
     pads: Mutex<Vec<Option<Arc<Track>>>>,
     /// Open MIDI input ports (dropping a connection closes the port).
     midi: Mutex<Vec<midir::MidiInputConnection<()>>>,
+    /// Matching output ports, for controller LEDs.
+    midi_out: Mutex<Vec<midir::MidiOutputConnection>>,
 }
 
 impl AppState {
@@ -65,12 +69,13 @@ fn list_audio_devices() -> Vec<engine::DeviceInfo> {
 
 /// (Re)start audio on a device. Loaded tracks and pads carry over.
 #[tauri::command]
-fn start_audio(device: Option<String>, state: State<AppState>) -> Result<engine::AudioStatus, String> {
+fn start_audio(device: Option<String>, exclusive: Option<bool>, state: State<AppState>) -> Result<engine::AudioStatus, String> {
     let mut slot = state.engine.lock().unwrap();
     *slot = None; // close the old device first
-    let mut handle = engine::start(device.as_deref()).or_else(|e| {
+    let exclusive = exclusive.unwrap_or(false);
+    let mut handle = engine::start(device.as_deref(), exclusive).or_else(|e| {
         // Configured device unplugged: fall back to the default one.
-        if device.is_some() { engine::start(None) } else { Err(e) }
+        if device.is_some() { engine::start(None, exclusive) } else { Err(e) }
     })?;
     for (d, t) in state.decks.lock().unwrap().iter().enumerate() {
         if let Some(t) = t {
@@ -186,6 +191,9 @@ pub fn run() {
             open_folder,
             midi_inputs,
             midi_open,
+            midi_send,
+            import_rekordbox,
+            import_serato,
             take_crash_log,
             store_read,
             store_write,
@@ -367,7 +375,57 @@ fn midi_open(names: Vec<String>, app: tauri::AppHandle, state: State<AppState>) 
         conns.push(conn);
         opened.push(name);
     }
+    open_outputs(&opened, &state);
     Ok(opened)
+}
+
+/// Open the output port that belongs to each opened input (same name, or one name contains the other).
+fn open_outputs(inputs: &[String], state: &AppState) {
+    let mut outs = state.midi_out.lock().unwrap();
+    outs.clear();
+    let norm = |s: &str| s.to_lowercase().trim_start_matches(|c: char| c.is_ascii_digit() || c == '-' || c == ' ').to_string();
+    for name in inputs {
+        let Ok(out) = midir::MidiOutput::new("OpenDeck") else { return };
+        let want = norm(name);
+        let port = out.ports().into_iter().find(|p| {
+            let n = norm(&out.port_name(p).unwrap_or_default());
+            !n.is_empty() && (n == want || n.contains(&want) || want.contains(&n))
+        });
+        if let Some(port) = port {
+            if let Ok(c) = out.connect(&port, "opendeck-out") {
+                outs.push(c);
+            }
+        }
+    }
+}
+
+/// Send short MIDI messages to every open controller output (LED feedback).
+#[tauri::command]
+fn midi_send(msgs: Vec<[u8; 3]>, state: State<AppState>) {
+    let mut outs = state.midi_out.lock().unwrap();
+    for c in outs.iter_mut() {
+        for m in &msgs {
+            let _ = c.send(m);
+        }
+    }
+}
+
+// ---------- import from other DJ apps ----------
+
+#[tauri::command]
+async fn import_rekordbox(path: PathBuf) -> Result<import::Import, String> {
+    let xml = std::fs::read_to_string(&path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    import::rekordbox(&xml)
+}
+
+/// Serato library folder: the given one, or Music\_Serato_.
+#[tauri::command]
+async fn import_serato(dir: Option<PathBuf>, app: tauri::AppHandle) -> Result<import::Import, String> {
+    let dir = match dir {
+        Some(d) => d,
+        None => app.path().audio_dir().map_err(|e| e.to_string())?.join("_Serato_"),
+    };
+    import::serato(&dir)
 }
 
 // ---------- crash log ----------

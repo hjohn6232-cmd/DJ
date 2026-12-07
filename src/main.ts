@@ -88,9 +88,10 @@ let status: AudioStatus | null = null;
 async function bootAudio() {
   const el = $("audio-status");
   try {
-    status = await startAudio(settings.device);
+    status = await startAudio(settings.device, settings.exclusive);
     el.classList.remove("err");
-    el.textContent = `${status.device} · ${status.sample_rate / 1000} kHz · ${status.channels} ch · ~${status.buffer_ms.toFixed(1)} ms buffer`;
+    el.textContent = `${status.device} · ${status.sample_rate / 1000} kHz · ${status.channels} ch · ~${status.buffer_ms.toFixed(1)} ms buffer${status.exclusive ? " · exclusive" : ""}`;
+    if (status.note) toast(`Exclusive mode unavailable, using normal mode: ${status.note}`, 6000);
     applyRouting();
     await resendSticky();
     // Reloaded tracks start fresh in the new engine: restore their saved cues and grid.
@@ -113,6 +114,7 @@ function applySetting(k: keyof Settings) {
   const root = document.documentElement.style;
   switch (k) {
     case "device":
+    case "exclusive":
       bootAudio().then(() => pads.applyPreset());
       break;
     case "routing":

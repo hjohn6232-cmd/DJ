@@ -7,6 +7,7 @@ export interface Settings {
   // Audio
   device: string | null;
   routing: "auto" | "outputs34" | "split" | "off";
+  exclusive: boolean;
   // Decks
   pitchRange: number;
   hotcuePlays: boolean;
@@ -42,6 +43,7 @@ export interface Settings {
 export const DEFAULTS: Settings = {
   device: null,
   routing: "auto",
+  exclusive: false,
   pitchRange: 8,
   hotcuePlays: true,
   loadLock: true,
@@ -141,6 +143,10 @@ const SECTIONS: Section[] = [
         key: "routing", label: "Headphones (cue)", kind: "select",
         hint: "Controllers with a built-in sound card send headphones on outputs 3/4.",
         options: [["auto", "Automatic"], ["outputs34", "Outputs 3/4 (DJ controller)"], ["split", "Split: master left / cue right"], ["off", "Off"]],
+      },
+      {
+        key: "exclusive", label: "Exclusive mode (lowest latency)", kind: "toggle",
+        hint: "About 3 ms instead of 10 ms, so jog and scratch feel tighter. Other apps go silent on this device while OpenDeck runs. Falls back to normal mode if the device is busy.",
       },
     ],
   },

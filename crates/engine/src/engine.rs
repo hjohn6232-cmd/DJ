@@ -575,6 +575,10 @@ pub struct AudioStatus {
     pub sample_rate: u32,
     pub channels: u16,
     pub buffer_ms: f32,
+    /// True when the device is held in WASAPI exclusive mode.
+    pub exclusive: bool,
+    /// Why exclusive mode was asked for but not used, if it was.
+    pub note: Option<String>,
 }
 
 pub fn list_devices() -> Vec<DeviceInfo> {
@@ -707,7 +711,8 @@ impl Drop for EngineHandle {
 }
 
 /// Open an output device (by name, or the system default) and start the engine.
-pub fn start(device_name: Option<&str>) -> Result<EngineHandle, String> {
+/// With `exclusive`, try WASAPI exclusive mode first and fall back to shared mode.
+pub fn start(device_name: Option<&str>, exclusive: bool) -> Result<EngineHandle, String> {
     let (cmd_tx, cmd_rx) = RingBuffer::<Command>::new(4096);
     let (trash_tx, trash_rx) = RingBuffer::<Arc<Track>>::new(64);
     // 4 s of stereo at up to 96 kHz between the audio thread and the recorder.
@@ -722,7 +727,21 @@ pub fn start(device_name: Option<&str>) -> Result<EngineHandle, String> {
     let thread = std::thread::Builder::new()
         .name("opendeck-audio".into())
         .spawn(move || {
-            let result = open_stream(name.as_deref(), cmd_rx, trash_tx, rec_tx, shared2);
+            let (mut cmd_rx, mut trash_tx, mut rec_tx, mut shared2) = (cmd_rx, trash_tx, rec_tx, shared2);
+            let mut note = None;
+            if exclusive {
+                match exclusive::run(name.as_deref(), cmd_rx, trash_tx, rec_tx, shared2, &ready_tx, &stop_rx) {
+                    Ok(()) => return,
+                    Err((mix, why)) => {
+                        eprintln!("exclusive mode unavailable: {why}");
+                        note = Some(why);
+                        let Mix { commands, trash, rec, shared, .. } = *mix;
+                        (cmd_rx, trash_tx, rec_tx, shared2) = (commands, trash, rec, shared);
+                    }
+                }
+            }
+            let result = open_stream(name.as_deref(), cmd_rx, trash_tx, rec_tx, shared2)
+                .map(|(s, mut st)| { st.note = note; (s, st) });
             match result {
                 Ok((stream, status)) => {
                     let _ = ready_tx.send(Ok(status));
@@ -783,10 +802,39 @@ fn open_stream(
         _ => sr / 100, // WASAPI shared mode: typically 10 ms
     };
 
+    let mix = new_mix(sr, out_ch, commands, trash, rec, shared);
+
+    let stream = match format {
+        SampleFormat::F32 => build::<f32>(&device, &config, mix, out_ch),
+        SampleFormat::I16 => build::<i16>(&device, &config, mix, out_ch),
+        SampleFormat::I32 => build::<i32>(&device, &config, mix, out_ch),
+        SampleFormat::U16 => build::<u16>(&device, &config, mix, out_ch),
+        f => return Err(format!("Unsupported sample format {f:?}")),
+    }?;
+    stream.play().map_err(|e| e.to_string())?;
+    let status = AudioStatus {
+        device: dev_name,
+        sample_rate: sr,
+        channels: out_ch as u16,
+        buffer_ms: buffer_frames as f32 * 1000.0 / sr as f32,
+        exclusive: false,
+        note: None,
+    };
+    Ok((stream, status))
+}
+
+fn new_mix(
+    sr: u32,
+    out_ch: usize,
+    commands: Consumer<Command>,
+    trash: Producer<Arc<Track>>,
+    rec: Producer<f32>,
+    shared: Arc<Shared>,
+) -> Mix {
     shared.sample_rate.store(sr, Relaxed);
     shared.channels.store(out_ch as u32, Relaxed);
     let fs = sr as f32;
-    let mix = Mix {
+    Mix {
         rate: sr as f64,
         decks: [Deck::default(), Deck::default()],
         channels: [Channel::new(fs), Channel::new(fs)],
@@ -806,23 +854,7 @@ fn open_stream(
         trash,
         rec,
         shared,
-    };
-
-    let stream = match format {
-        SampleFormat::F32 => build::<f32>(&device, &config, mix, out_ch),
-        SampleFormat::I16 => build::<i16>(&device, &config, mix, out_ch),
-        SampleFormat::I32 => build::<i32>(&device, &config, mix, out_ch),
-        SampleFormat::U16 => build::<u16>(&device, &config, mix, out_ch),
-        f => return Err(format!("Unsupported sample format {f:?}")),
-    }?;
-    stream.play().map_err(|e| e.to_string())?;
-    let status = AudioStatus {
-        device: dev_name,
-        sample_rate: sr,
-        channels: out_ch as u16,
-        buffer_ms: buffer_frames as f32 * 1000.0 / sr as f32,
-    };
-    Ok((stream, status))
+    }
 }
 
 fn build<T: SizedSample + FromSample<f32>>(
@@ -873,6 +905,9 @@ fn build<T: SizedSample + FromSample<f32>>(
         Err(e) => Err(e.to_string()),
     }
 }
+
+#[path = "exclusive.rs"]
+mod exclusive;
 
 #[cfg(test)]
 mod perf_tests {

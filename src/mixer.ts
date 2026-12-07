@@ -122,6 +122,13 @@ export class Mixer {
     ctl({ t: "fxOn", deck: d, on });
   }
 
+  isFx(d: number) {
+    return this.fxState[d];
+  }
+  isPfl(d: number) {
+    return this.pfl[d];
+  }
+
   togglePfl(d: number) {
     this.pfl[d] = !this.pfl[d];
     this.cueBtns[d].classList.toggle("on", this.pfl[d]);
