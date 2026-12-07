@@ -1,7 +1,7 @@
 // One deck: header, overview, performance pads (hot cues / loops / rolls / beat jump),
 // spinning platter (scratch), pitch fader, loop & mode tools, transport, plus its
 // scrolling waveform in the top strip.
-import { ctl, DeckSnap, keyName, loadTrack, toast, trackWaveform, TrackInfo } from "./api";
+import { ctl, DeckSnap, keyName, loadTrack, prepareStems, toast, trackWaveform, TrackInfo } from "./api";
 import { settings } from "./settings";
 import { el, fitCanvas, fmtTime, MenuItem, promptText, showMenu, vslider } from "./widgets";
 
@@ -15,6 +15,8 @@ const MODE_LABEL: Record<PadMode, string> = { cues: "CUES", loop: "LOOP", roll: 
 const LOOP_SIZES = [1 / 4, 1 / 2, 1, 2, 4, 8, 16, 32];
 const ROLL_SIZES = [1 / 16, 1 / 8, 1 / 4, 1 / 2, 1, 2, 4, 8];
 const JUMP_SIZES = [-16, -8, -4, -1, 1, 4, 8, 16];
+export const STEMS = ["VOC", "DRUM", "BASS", "MEL"] as const;
+const STEM_FULL = ["vocals", "drums", "bass", "melody"];
 const beatsLabel = (b: number) => (b >= 1 ? String(b) : `1/${Math.round(1 / b)}`);
 
 /** Mix a hex colour towards black (f<0) or white (f>0). */
@@ -65,6 +67,12 @@ export class Deck {
   private btnPlay = el("button", "play", "▶ ❚❚");
   private btnSync = el("button", "sync", "SYNC");
   private tools: Record<string, HTMLButtonElement> = {};
+  private stemBtns: HTMLButtonElement[] = [];
+  private stemStatus = el("span", "stem-status");
+  /** Stem on/off (vocals, drums, bass, melody). */
+  stemOn = [true, true, true, true];
+  stemsReady = false;
+  private stemsBusy = false;
 
   constructor(public readonly idx: number, public readonly root: HTMLElement, private wave: HTMLCanvasElement) {
     this.build();
@@ -237,7 +245,29 @@ export class Deck {
       small("LOAD", "Open a file on this deck", () => this.pickFile()),
     );
 
-    this.root.append(head, this.overview, pads, body, tools, tr);
+    // Stems: mute or solo vocals / drums / bass / melody.
+    const stems = el("div", "stems");
+    const lbl = el("span", "stem-lbl", "STEMS");
+    lbl.title = "Stems: click to mute a part, right-click (or Shift-click) to hear it alone. The first press splits the track (10–25 s).";
+    stems.append(lbl);
+    STEMS.forEach((name, i) => {
+      const b = el("button", "stem on", name);
+      b.title = `${STEM_FULL[i]}: click to mute, right-click to solo`;
+      b.addEventListener("click", (e) => {
+        if (e.shiftKey) this.soloStem(i);
+        else this.toggleStem(i);
+        b.blur();
+      });
+      b.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        this.soloStem(i);
+      });
+      this.stemBtns.push(b);
+      stems.append(b);
+    });
+    stems.append(this.stemStatus);
+
+    this.root.append(head, this.overview, pads, body, stems, tools, tr);
   }
 
   // ---------- performance pads ----------
@@ -293,6 +323,74 @@ export class Deck {
 
   hotCue(i: number) {
     ctl({ t: "hotCue", deck: this.idx, idx: i });
+  }
+
+  // ---------- stems ----------
+
+  toggleStem(i: number) {
+    this.setStems(this.stemOn.map((on, j) => (j === i ? !on : on)));
+  }
+
+  /** Solo one part; soloing the part that is already alone brings everything back. */
+  soloStem(i: number) {
+    const alone = this.stemOn.every((on, j) => on === (j === i));
+    this.setStems(this.stemOn.map((_, j) => alone || j === i));
+  }
+
+  async setStems(on: boolean[]) {
+    if (!this.info) return;
+    this.stemOn = on;
+    this.renderStems();
+    if (!this.stemsReady && on.some((x) => !x)) {
+      const ok = await this.prepareStems();
+      if (!ok) return;
+    }
+    this.sendStems();
+  }
+
+  private sendStems() {
+    this.stemOn.forEach((on, stem) => ctl({ t: "stemGain", deck: this.idx, stem, v: on ? 1 : 0 }));
+  }
+
+  private renderStems() {
+    this.stemBtns.forEach((b, i) => b.classList.toggle("on", this.stemOn[i]));
+    this.root.classList.toggle("stems-cut", this.stemOn.some((x) => !x));
+  }
+
+  /** Split the loaded track into stems in the background. */
+  async prepareStems(): Promise<boolean> {
+    if (this.stemsReady) return true;
+    if (this.stemsBusy || !this.path) return false;
+    this.stemsBusy = true;
+    const path = this.path;
+    this.stemStatus.textContent = "splitting…";
+    try {
+      for (let tries = 0; ; tries++) {
+        try {
+          const ok = await prepareStems(this.idx);
+          if (this.path !== path) return false;
+          this.stemsReady = ok;
+          this.stemStatus.textContent = "";
+          if (ok) this.sendStems();
+          return ok;
+        } catch (e) {
+          // The previous track's split may still be winding down.
+          if (tries < 10 && String(e).includes("already")) await new Promise((r) => setTimeout(r, 300));
+          else throw e;
+        }
+      }
+    } catch (e) {
+      this.stemStatus.textContent = "";
+      toast(`Stems: ${e}`);
+      return false;
+    } finally {
+      this.stemsBusy = false;
+    }
+  }
+
+  /** Progress from the "stems" event, 0..1. */
+  stemProgress(p: number) {
+    if (this.stemsBusy) this.stemStatus.textContent = p >= 1 ? "" : `splitting ${Math.round(p * 100)}%`;
   }
 
   // ---------- modes ----------
@@ -437,7 +535,14 @@ export class Deck {
       this.taps = [];
       this.titleEl.textContent = info.title;
       this.artistEl.textContent = info.artist || "Unknown artist";
+      // New track: all stems back on (the engine keeps the levels per deck).
+      this.stemsReady = false;
+      this.stemOn = [true, true, true, true];
+      this.renderStems();
+      this.sendStems();
+      this.stemStatus.textContent = "";
       this.onLoaded(path, info);
+      if (settings.autoStems) this.prepareStems();
       return true;
     } catch (e) {
       this.titleEl.textContent = this.info?.title ?? "No track loaded";
@@ -468,7 +573,10 @@ export class Deck {
       if (this.mode === "cues") {
         const h = s.hotcues[i] ?? null;
         b.classList.toggle("set", h !== null);
-        b.title = h !== null ? `Hot cue ${i + 1} at ${fmtTime(h)} (right-click to clear)` : `Hot cue ${i + 1}: click to set`;
+        const label = h !== null ? this.phraseAt(h) : "";
+        const text = label ? `${i + 1} ${label}` : String(i + 1);
+        if (b.textContent !== text) b.textContent = text;
+        b.title = h !== null ? `Hot cue ${i + 1}${label ? ` (${label})` : ""} at ${fmtTime(h)} (right-click to clear)` : `Hot cue ${i + 1}: click to set`;
       } else if (this.mode === "loop") {
         b.classList.toggle("on", loopBeats > 0 && Math.abs(loopBeats - LOOP_SIZES[i]) < 0.01);
       } else if (this.mode === "roll") {
@@ -499,6 +607,11 @@ export class Deck {
       this.keyEl.textContent = k ? `${k.name} · ${k.camelot}${off ? ` (${off > 0 ? "+" : ""}${off})` : ""}` : "";
       this.keyEl.classList.toggle("shifted", off !== 0);
     }
+  }
+
+  /** Section name if a time sits on a detected phrase (auto hot cues). */
+  private phraseAt(sec: number) {
+    return this.info?.phrases?.find(([t]) => Math.abs(t - sec) < 0.05)?.[1].toUpperCase() ?? "";
   }
 
   /** Force the overview to be redrawn (e.g. after a colour change). */
@@ -672,6 +785,12 @@ export class Deck {
         g.rect(x, H / 2 - h, 1, h * 2);
       }
       g.fill();
+    }
+    // Song sections: ticks along the bottom, coloured by kind.
+    const kind: Record<string, string> = { Intro: "#9aa4b8", Drop: "#ff4d6d", Break: "#4da3ff", Outro: "#9aa4b8" };
+    for (const [t, label] of this.info?.phrases ?? []) {
+      g.fillStyle = kind[label] ?? "#fff";
+      g.fillRect(Math.round((t / this.info!.duration) * W), H * 0.7, 2, H * 0.3);
     }
     return img;
   }

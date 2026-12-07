@@ -1,12 +1,14 @@
 // OpenDeck UI entry point.
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { AudioStatus, ctl, openFolder, poll, resendSticky, startAudio, startRecording, stopRecording, takeCrashLog, toast } from "./api";
+import { listen } from "@tauri-apps/api/event";
+import { AudioStatus, ctl, openFolder, poll, resendSticky, startAudio, startRecording, stopRecording, takeCrashLog, toast, writeText } from "./api";
 import { Deck } from "./deck";
 import { Library } from "./library";
 import { initMidi } from "./midi";
 import { Mixer } from "./mixer";
-import { initSettingsDialog, loadSettings, onSettingChange, settings, Settings } from "./settings";
+import { initSettingsDialog, loadSettings, onSettingChange, setSetting, settings, Settings } from "./settings";
+import { AutoMix, History } from "./smart";
 import { Soundboard } from "./soundboard";
 import { flushStores, readStore, writeStore } from "./store";
 import { confirmBox, fmtTime, knob } from "./widgets";
@@ -18,7 +20,10 @@ await loadSettings();
 const decks = [0, 1].map((i) => new Deck(i, $(`deck-${i}`), $<HTMLCanvasElement>(`wave-${i}`)));
 const mixer = new Mixer($("mixer"));
 const pads = new Soundboard($("pads"));
-const library = new Library($("library"));
+const history = new History();
+await history.init();
+const library = new Library($("library"), history);
+const automix = new AutoMix(decks, mixer);
 decks[0].other = decks[1];
 decks[1].other = decks[0];
 decks.forEach((d) => {
@@ -29,6 +34,30 @@ decks.forEach((d) => {
 });
 $("sb-vol").append(knob({ label: "VOL", value: 1, max: 1.5, reset: 1, small: true, onChange: (v) => ctl({ t: "padsVolume", v }) }).el);
 $("sb-stop").addEventListener("click", () => pads.stopAll());
+const sbQuant = $<HTMLSelectElement>("sb-quant");
+sbQuant.addEventListener("change", () => {
+  setSetting("padQuant", Number(sbQuant.value));
+  sbQuant.blur();
+});
+
+// ---------- smart: auto-mix, history, suggestions, stems ----------
+mixer.autoBtn.addEventListener("click", () => {
+  mixer.autoBtn.blur();
+  automix.start();
+});
+mixer.onManualXfader = () => automix.cancel();
+automix.onProgress = (p) => {
+  mixer.autoBtn.classList.toggle("on", p !== null);
+  mixer.autoBtn.textContent = p === null ? "AUTO ⇄" : `${Math.round(p * 100)}%`;
+};
+library.nowPlaying = () => {
+  const d = automix.onAirDeck();
+  const deck = d === null ? null : decks[d];
+  return deck?.path ? { path: deck.path, bpm: deck.snap.bpm * deck.snap.rate } : null;
+};
+history.onChange = () => library.refreshSuggestions();
+let lastOnAir: number | null = null;
+listen<[number, number]>("stems", (e) => decks[e.payload[0]]?.stemProgress(e.payload[1]));
 $("btn-help").addEventListener("click", () => $<HTMLDialogElement>("help").showModal());
 initSettingsDialog();
 
@@ -48,6 +77,9 @@ decks.forEach(
   (d) =>
     (d.onLoaded = (path, info) => {
       library.trackLoaded(d.idx, path, info);
+      const m = library.meta(path);
+      history.loadedOn(d.idx, { path, title: info.title || m?.title || path, artist: info.artist, bpm: info.bpm });
+      library.refreshSuggestions();
       if (settings.autoGain && info.gain_db !== undefined) mixer.setTrimDb(d.idx, info.gain_db);
       saveSession();
     }),
@@ -66,11 +98,13 @@ recBtn.addEventListener("click", async () => {
       const name = `OpenDeck mix ${n.getFullYear()}-${p2(n.getMonth() + 1)}-${p2(n.getDate())} ${p2(n.getHours())}-${p2(n.getMinutes())}`;
       await startRecording(name);
       recording = true;
+      recStart = Date.now();
       toast("Recording the master output");
     } else {
       recording = false;
       const path = await stopRecording();
-      toast(`Saved ${path.split(/[\/]/).pop()}. Click REC FOLDER to open it.`, 5000);
+      await saveSetlist(path);
+      toast(`Saved ${path.split(/[\\/]/).pop()} with its setlist and CUE sheet. Click REC FOLDER to open it.`, 5000);
       lastRecording = path;
     }
   } catch (e) {
@@ -80,6 +114,20 @@ recBtn.addEventListener("click", async () => {
   recBtn.classList.toggle("on", recording);
 });
 let lastRecording: string | null = null;
+let recStart = 0;
+
+/** Write "<mix>.cue" (track markers for players and uploads) and "<mix>.txt" next to a recording. */
+async function saveSetlist(wav: string) {
+  const base = wav.replace(/\.wav$/i, "");
+  const name = wav.split(/[\\/]/).pop()!;
+  if (!history.current.plays.length) return;
+  try {
+    await writeText(`${base}.cue`, history.cueSheet(recStart, Date.now(), name));
+    await writeText(`${base}.txt`, History.text(history.current));
+  } catch (e) {
+    toast(`Could not save the setlist: ${e}`);
+  }
+}
 $("btn-recdir").addEventListener("click", () => openFolder(lastRecording).catch((e) => toast(String(e))));
 
 // ---------- audio device ----------
@@ -120,6 +168,13 @@ function applySetting(k: keyof Settings) {
     case "routing":
       applyRouting();
       break;
+    case "limiter":
+      ctl({ t: "limiter", on: settings.limiter });
+      break;
+    case "padQuant":
+      sbQuant.value = String(settings.padQuant);
+      ctl({ t: "padQuant", mode: settings.padQuant });
+      break;
     case "pitchRange":
       decks.forEach((d) => d.setRange(settings.pitchRange));
       break;
@@ -154,7 +209,7 @@ function applySetting(k: keyof Settings) {
   }
 }
 onSettingChange(applySetting);
-for (const k of ["pitchRange", "hotcuePlays", "motorStart", "colorA", "waveSize", "bottomSize", "bottomLayout", "showKeyHints", "uiScale"] as const) {
+for (const k of ["limiter", "padQuant", "pitchRange", "hotcuePlays", "motorStart", "colorA", "waveSize", "bottomSize", "bottomLayout", "showKeyHints", "uiScale"] as const) {
   applySetting(k);
 }
 
@@ -176,6 +231,7 @@ $("win-close").addEventListener("click", async () => {
   if (recording) {
     try {
       const p = await stopRecording();
+      await saveSetlist(p);
       toast(`Recording saved: ${p}`);
     } catch {}
   }
@@ -213,6 +269,7 @@ async function recoverSession() {
 
 // ---------- state polling + drawing ----------
 const dspEl = $("dsp");
+let lastFrame = performance.now();
 async function loop() {
   for (;;) {
     try {
@@ -223,16 +280,26 @@ async function loop() {
           library.observe(i, s.decks[i]);
         });
         mixer.meters([s.decks[0].level, s.decks[1].level]);
-        pads.update(s.pads);
+        pads.update(s.pads, s.pads_pending);
+        mixer.limiting(s.limit_db);
+        const now = performance.now();
+        const dt = Math.min(0.5, (now - lastFrame) / 1000);
+        lastFrame = now;
+        history.tick(dt, [mixer.onAir(0), mixer.onAir(1)], [s.decks[0].playing, s.decks[1].playing]);
+        const air = automix.onAirDeck();
+        if (air !== lastOnAir) {
+          lastOnAir = air;
+          library.refreshSuggestions();
+        }
         $("vu-ml").style.setProperty("--v", `${Math.min(100, s.master[0] * 100)}%`);
         $("vu-mr").style.setProperty("--v", `${Math.min(100, s.master[1] * 100)}%`);
         if (recording && s.rec === null) {
           // The recorder stopped by itself (e.g. disk full).
           recording = false;
           recBtn.classList.remove("on");
-          stopRecording().then((p) => toast(`Recording stopped: ${p}`)).catch((e) => toast(String(e), 8000));
+          stopRecording().then(async (p) => (await saveSetlist(p), toast(`Recording stopped: ${p}`))).catch((e) => toast(String(e), 8000));
         }
-        recTime.textContent = s.rec !== null ? fmtTime(s.rec).replace(/.d$/, "") : "";
+        recTime.textContent = s.rec !== null ? fmtTime(s.rec).replace(/\.\d$/, "") : "";
         dspEl.textContent = `DSP ${Math.round(s.dsp * 100)}%`;
         dspEl.classList.toggle("hot", s.dsp > 0.7);
       }
@@ -273,6 +340,7 @@ deckExtra(1, "KeyU", "KeyH", "KeyJ", "KeyN");
 keys.ArrowLeft = { down: () => mixer.setXfader(0) };
 keys.ArrowDown = { down: () => mixer.setXfader(0.5) };
 keys.ArrowRight = { down: () => mixer.setXfader(1) };
+keys.KeyT = { down: () => automix.start() };
 const shiftKeys: Record<string, () => void> = {
   ArrowLeft: () => library.loadSelected(0),
   ArrowRight: () => library.loadSelected(1),

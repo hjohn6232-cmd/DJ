@@ -21,6 +21,8 @@ struct AppState {
     midi: Mutex<Vec<midir::MidiInputConnection<()>>>,
     /// Matching output ports, for controller LEDs.
     midi_out: Mutex<Vec<midir::MidiOutputConnection>>,
+    /// A stem separation is running for this deck.
+    stems_busy: [std::sync::atomic::AtomicBool; 2],
 }
 
 impl AppState {
@@ -44,6 +46,8 @@ struct TrackInfo {
     key: i8,
     /// Suggested trim to reach the target loudness.
     gain_db: f32,
+    /// Song sections: (seconds, "Intro" | "Drop" | "Break" | "Outro").
+    phrases: Vec<(f64, &'static str)>,
 }
 
 impl From<&Track> for TrackInfo {
@@ -58,6 +62,7 @@ impl From<&Track> for TrackInfo {
             waveform_bin: engine::WAVEFORM_BIN,
             key: t.analysis.key,
             gain_db: t.analysis.gain_db,
+            phrases: t.analysis.phrases.clone(),
         }
     }
 }
@@ -105,6 +110,45 @@ async fn load_track(deck: usize, path: PathBuf, state: State<'_, AppState>) -> R
     state.decks.lock().unwrap()[deck] = Some(track.clone());
     state.send(Command::Load(deck, track));
     Ok(info)
+}
+
+/// Split the track on a deck into vocals / drums / bass / melody in the background.
+/// Emits "stems" events with [deck, progress 0..1]. Returns false if the deck got another track first.
+#[tauri::command]
+async fn prepare_stems(deck: usize, app: tauri::AppHandle, state: State<'_, AppState>) -> Result<bool, String> {
+    use std::sync::atomic::Ordering::SeqCst;
+    let track = state.decks.lock().unwrap().get(deck).cloned().flatten().ok_or("No track on this deck")?;
+    if track.stems.get().is_some() {
+        return Ok(true);
+    }
+    if state.stems_busy[deck].swap(true, SeqCst) {
+        return Err("Stems are already being prepared on this deck".into());
+    }
+    let t2 = track.clone();
+    let app2 = app.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        let mut last = -1.0f32;
+        let stems = engine::separate_stems(&t2, |p| {
+            if p - last >= 0.02 || p >= 1.0 {
+                last = p;
+                let _ = app2.emit("stems", (deck, p));
+            }
+            // Give up if the deck was loaded with something else.
+            let st = app2.state::<AppState>();
+            let same = st.decks.lock().unwrap()[deck].as_ref().is_some_and(|t| Arc::ptr_eq(t, &t2));
+            same
+        });
+        match stems {
+            Some(s) => {
+                let _ = t2.stems.set(s);
+                true
+            }
+            None => false,
+        }
+    })
+    .await;
+    state.stems_busy[deck].store(false, SeqCst);
+    res.map_err(|e| e.to_string())
 }
 
 /// Waveform bytes for the track on a deck (4 bytes per bin: peak, low, mid, high).
@@ -188,10 +232,12 @@ pub fn run() {
             poll,
             start_recording,
             stop_recording,
+            write_text,
             open_folder,
             midi_inputs,
             midi_open,
             midi_send,
+            prepare_stems,
             import_rekordbox,
             import_serato,
             take_crash_log,
@@ -325,6 +371,18 @@ fn stop_recording(state: State<AppState>) -> Result<String, String> {
     let mut e = state.engine.lock().unwrap();
     let e = e.as_mut().ok_or("Audio is not running")?;
     e.stop_recording().map(|p| p.to_string_lossy().into_owned())
+}
+
+/// Save a text file (setlist, CUE sheet) next to a recording. Only .txt / .cue inside the recordings folder.
+#[tauri::command]
+fn write_text(path: PathBuf, text: String, app: tauri::AppHandle) -> Result<(), String> {
+    let dir = recordings_dir(&app)?.canonicalize().map_err(|e| e.to_string())?;
+    let parent = path.parent().ok_or("Bad path")?.canonicalize().map_err(|e| e.to_string())?;
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    if parent != dir || !(ext == "txt" || ext == "cue") {
+        return Err("Can only write .txt / .cue files to the recordings folder".into());
+    }
+    std::fs::write(&path, text).map_err(|e| e.to_string())
 }
 
 /// Show a file (or folder) in Explorer. With no path, opens the recordings folder.

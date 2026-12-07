@@ -61,7 +61,7 @@ kbd { background: var(--panel-2); border: 1px solid var(--line); border-radius: 
 .console { display: grid; grid-template-columns: 1fr 330px 1fr; gap: 8px; padding: 8px; min-height: 0; }
 .deck, .mixer { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px; min-height: 0; }
 
-.deck { display: grid; grid-template-rows: auto clamp(20px, 3.4vh, 34px) auto minmax(0, 1fr) auto auto; gap: clamp(4px, 1vh, 8px); --c: var(--a); }
+.deck { display: grid; grid-template-rows: auto clamp(20px, 3.4vh, 34px) auto minmax(0, 1fr) auto auto auto; gap: clamp(4px, 1vh, 8px); --c: var(--a); }
 #deck-1 { --c: var(--b); }
 .deck-head { display: flex; gap: 10px; align-items: center; }
 .deck-letter { width: 26px; height: 26px; border-radius: 6px; background: var(--c); color: #000; display: grid; place-items: center; font-weight: 800; }
@@ -106,7 +106,7 @@ input.vert.up { direction: rtl; }
 .strip .cue-btn { padding: 2px 10px; font-size: 11px; }
 .strip .cue-btn.on { background: #ffd23f; color: #000; }
 .master-col { display: flex; flex-direction: column; align-items: center; gap: clamp(4px, 1.4vh, 14px); justify-content: flex-start; padding-top: 4px; }
-.xf { display: grid; grid-template-columns: auto 1fr auto; gap: 8px; align-items: center; }
+.xf { display: grid; grid-template-columns: auto 1fr auto auto; gap: 8px; align-items: center; }
 .xf input { width: 100%; }
 .xf select { background: var(--panel-2); color: var(--text); border: 1px solid var(--line); border-radius: 4px; font-size: 11px; }
 .xf .rev.on { color: var(--hot); border-color: var(--hot); }
@@ -180,7 +180,7 @@ body.no-hints .sb-hint { display: none; }
 .lib-item.drop { outline: 2px dashed var(--a); }
 .lib-item .nm { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .lib-item .ct { color: var(--dim); font-size: 11px; font-variant-numeric: tabular-nums; }
-.lib-main { display: grid; grid-template-rows: auto minmax(0, 1fr); min-width: 0; min-height: 0; }
+.lib-main { display: grid; grid-template-rows: auto auto minmax(0, 1fr); min-width: 0; min-height: 0; }
 .lib-bar { display: flex; align-items: center; gap: 8px; padding: 4px 8px; }
 .lib-title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .lib-count { color: var(--dim); font-size: 12px; flex: 1; white-space: nowrap; }
@@ -309,3 +309,24 @@ dialog label.midi-port { display: flex; flex-direction: row; align-items: center
 .midi-row { display: grid; grid-template-columns: 1fr 150px 72px; gap: 8px; align-items: center; padding: 3px 0; border-bottom: 1px solid var(--line); font-size: 12px; }
 .midi-src { color: var(--dim); font-variant-numeric: tabular-nums; font-size: 11px; }
 .midi-row button.on { color: #ffd23f; border-color: #ffd23f; }
+
+/* ---------- smart features ---------- */
+.stems { display: flex; gap: 4px; align-items: center; }
+.stems .stem-lbl { font-size: 10px; font-weight: 700; color: var(--dim); letter-spacing: 0.06em; cursor: help; }
+.stems .stem { flex: 1; min-width: 0; padding: clamp(1px, 0.35vh, 3px) 4px; font-size: 10px; font-weight: 700; color: var(--dim); border-color: #2a303c; }
+.stems .stem.on { color: var(--c); border-color: color-mix(in srgb, var(--c) 55%, #2a303c); }
+.deck.stems-cut .stems .stem:not(.on) { color: #ff4d6d; border-color: #ff4d6d; text-decoration: line-through; }
+.stems .stem-status { font-size: 10px; color: var(--dim); min-width: 0; white-space: nowrap; }
+.stems .stem-status:empty { display: none; }
+.hc { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.auto-btn { white-space: nowrap; min-width: 64px; }
+.auto-btn.on { color: #000; background: var(--hot); border-color: var(--hot); }
+.lim-led { font-size: 10px; font-weight: 800; letter-spacing: 0.08em; color: #3a4150; border: 1px solid #2a303c; border-radius: 4px; padding: 1px 5px; cursor: help; }
+.lim-led.on { color: #000; background: #ffd23f; border-color: #ffd23f; }
+.lib-viewbar { display: flex; align-items: center; gap: 6px; padding: 0 8px 4px; }
+.lib-viewbar[hidden] { display: none; }
+.lib-viewbar button.on { color: #000; background: var(--a); border-color: var(--a); }
+.lib-viewbar select, #sb-quant { background: var(--panel-2); color: var(--text); border: 1px solid var(--line); border-radius: 4px; font-size: 11px; }
+.lib-table .why { margin-left: 8px; font-size: 10px; color: var(--dim); }
+.pad.pending { animation: pad-wait 0.25s steps(2) infinite; }
+@keyframes pad-wait { 50% { filter: brightness(1.8); } }

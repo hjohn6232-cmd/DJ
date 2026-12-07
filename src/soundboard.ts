@@ -244,8 +244,11 @@ export class Soundboard {
   }
 
   /** Light up pads that are playing (bitmask from the engine). */
-  update(bits: number) {
-    for (let i = 0; i < COUNT; i++) this.els[i].classList.toggle("playing", !!(bits & (1 << i)));
+  update(bits: number, pending = 0) {
+    for (let i = 0; i < COUNT; i++) {
+      this.els[i].classList.toggle("playing", !!(bits & (1 << i)));
+      this.els[i].classList.toggle("pending", !!(pending & (1 << i)));
+    }
   }
 
   padElement(i: number) {

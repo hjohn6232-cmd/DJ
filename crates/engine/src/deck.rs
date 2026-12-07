@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::{stretch::Stretcher, track::Track};
+use crate::{stretch::Stretcher, track::{Frames, StemMix, Track}};
 
 /// Time for the platter to follow the hand while scratching. Small enough to
 /// feel immediate, large enough to smooth out jittery input events.
@@ -57,6 +57,9 @@ pub struct Deck {
     pub key_shift: f64,
     stretch: Stretcher,
     stretching: bool,
+    /// Stem levels asked for (vocals, drums, bass, melody) and the smoothed current ones.
+    pub stem_target: [f32; 4],
+    stem_gain: [f32; 4],
 }
 
 impl Default for Deck {
@@ -92,6 +95,8 @@ impl Default for Deck {
             key_shift: 0.0,
             stretch: Stretcher::default(),
             stretching: false,
+            stem_target: [1.0; 4],
+            stem_gain: [1.0; 4],
         }
     }
 }
@@ -142,6 +147,11 @@ impl Deck {
     /// Fractional beat index at a position.
     fn beat_index(&self, pos: f64) -> f64 {
         (pos - self.grid_origin()) / self.period()
+    }
+
+    /// Beat number at the playhead (fractional, 0 = first beat).
+    pub fn beat_now(&self) -> f64 {
+        self.beat_index(self.pos)
     }
 
     /// Position within the current beat, 0..1.
@@ -523,15 +533,33 @@ impl Deck {
             self.stretching = stretch;
         }
 
+        // Stems: glide the levels so mutes don't click.
+        let stems = track.stems.get();
+        for (g, t) in self.stem_gain.iter_mut().zip(self.stem_target) {
+            *g += (t - *g) * 0.3;
+            if (t - *g).abs() < 1e-3 {
+                *g = t;
+            }
+        }
+        let mix = stems
+            .filter(|_| self.stem_gain.iter().any(|g| *g != 1.0))
+            .map(|s| StemMix { track: &track, stems: s, gains: self.stem_gain });
+
         let inv_n = 1.0 / n.max(1) as f64;
         let loop_on = self.loop_active && self.loop_valid();
         for (i, f) in out.chunks_exact_mut(2).enumerate() {
             let s = start_speed + (end_speed - start_speed) * (i as f64 * inv_n);
             let (l, r) = if stretch {
                 let pitch = if self.keylock { shift } else { s * shift };
-                self.stretch.next(&track, self.pos, pitch * ratio)
+                match &mix {
+                    Some(m) => self.stretch.next(m, self.pos, pitch * ratio),
+                    None => self.stretch.next(&*track, self.pos, pitch * ratio),
+                }
             } else {
-                track.frame_at(self.pos)
+                match &mix {
+                    Some(m) => m.frame_at(self.pos),
+                    None => track.frame_at(self.pos),
+                }
             };
             f[0] = l;
             f[1] = r;
@@ -584,7 +612,7 @@ mod tests {
             frames,
             title: "t".into(),
             artist: String::new(),
-            analysis: Analysis::default(),
+            analysis: Analysis::default(), stems: Default::default()
         })
     }
 
@@ -662,7 +690,7 @@ mod hotcue_tests {
             frames: 44100 * 20,
             title: String::new(),
             artist: String::new(),
-            analysis: Analysis::default(),
+            analysis: Analysis::default(), stems: Default::default()
         });
         let mut d = Deck::default();
         d.load(t.clone());
@@ -691,7 +719,7 @@ mod loop_tests {
         let mut analysis = Analysis::default();
         analysis.bpm = 120.0; // 0.5 s per beat
         analysis.first_beat = 0.0;
-        Arc::new(Track { samples: vec![0; 44100 * 60 * 2], sample_rate: 44100, frames: 44100 * 60, title: String::new(), artist: String::new(), analysis })
+        Arc::new(Track { samples: vec![0; 44100 * 60 * 2], sample_rate: 44100, frames: 44100 * 60, title: String::new(), artist: String::new(), analysis, stems: Default::default() })
     }
 
     fn run(d: &mut Deck, secs: f64) {

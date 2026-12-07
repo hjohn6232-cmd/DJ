@@ -12,6 +12,8 @@ export interface TrackInfo {
   /** 0..11 major (C..B), 12..23 minor, -1 unknown. */
   key: number;
   gain_db: number;
+  /** Song sections: [seconds, "Intro" | "Drop" | "Break" | "Outro"]. */
+  phrases: [number, string][];
 }
 export interface DeckSnap {
   pos: number;
@@ -41,6 +43,10 @@ export interface Snapshot {
   rec: number | null;
   /** Audio thread load 0..1. */
   dsp: number;
+  /** Master limiter gain reduction in dB (0 = idle). */
+  limit_db: number;
+  /** Bit mask of pads waiting for the next beat / bar. */
+  pads_pending: number;
 }
 export interface DeviceInfo {
   name: string;
@@ -68,11 +74,12 @@ const STICKY = new Set([
   "rate", "gain", "eq", "filter", "fader", "pfl", "xfader", "xfCurve", "xfReverse",
   "master", "phones", "cueMix", "cueRouting", "padVolume", "padMode", "padsVolume", "motor", "hotCuePlays",
   "quantize", "slip", "keyLock", "keyShift", "fxKind", "fxOn", "fxAmount", "fxBeats",
+  "stemGain", "padQuant", "limiter",
 ]);
 const sticky = new Map<string, Ctl>();
 
 export function ctl(msg: Ctl) {
-  if (STICKY.has(msg.t)) sticky.set(`${msg.t}:${msg.deck ?? ""}:${msg.band ?? ""}:${msg.pad ?? ""}`, msg);
+  if (STICKY.has(msg.t)) sticky.set(`${msg.t}:${msg.deck ?? ""}:${msg.band ?? ""}:${msg.pad ?? ""}:${msg.stem ?? ""}`, msg);
   invoke("control", { msg }).catch((e) => console.error("control", msg, e));
 }
 
@@ -93,6 +100,8 @@ export const openFolder = (path: string | null = null) => invoke("open_folder", 
 export const midiInputs = () => invoke<string[]>("midi_inputs");
 export const midiOpen = (names: string[]) => invoke<string[]>("midi_open", { names });
 export const takeCrashLog = () => invoke<string | null>("take_crash_log");
+export const prepareStems = (deck: number) => invoke<boolean>("prepare_stems", { deck });
+export const writeText = (path: string, text: string) => invoke<void>("write_text", { path, text });
 export const poll = () => invoke<Snapshot | null>("poll");
 
 const NOTES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];

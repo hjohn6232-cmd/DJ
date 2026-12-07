@@ -18,7 +18,14 @@ export class Mixer {
   private ctrls = new Map<string, (v: number) => void>();
   private pfl = [false, false];
   private curve = el("select");
+  private faderVal = [1, 1];
+  private reversed = false;
   xfader!: HTMLInputElement;
+  /** Auto-mix button (main wires it up) and the master limiter light. */
+  autoBtn = el("button", "small auto-btn", "AUTO ⇄");
+  limLed = el("span", "lim-led", "LIM");
+  /** Called when someone moves the crossfader by hand (cancels auto-mix). */
+  onManualXfader: () => void = () => {};
 
   constructor(root: HTMLElement) {
     const strips = el("div", "strips");
@@ -62,13 +69,18 @@ export class Mixer {
     const row = el("div", "fader-row");
     const fader = vslider(0, 1, 0.001, 1, true);
     fader.style.accentColor = c;
-    fader.addEventListener("input", () => ctl({ t: "fader", deck: d, v: Math.pow(Number(fader.value), 1.5) }));
+    fader.addEventListener("input", () => {
+      this.faderVal[d] = Number(fader.value);
+      ctl({ t: "fader", deck: d, v: Math.pow(Number(fader.value), 1.5) });
+    });
     fader.addEventListener("dblclick", () => {
       fader.value = "1";
+      this.faderVal[d] = 1;
       ctl({ t: "fader", deck: d, v: 1 });
     });
     this.ctrls.set(`fader:${d}`, (v) => {
       fader.value = String(v);
+      this.faderVal[d] = v;
       ctl({ t: "fader", deck: d, v: Math.pow(v, 1.5) });
     });
     const vu = el("div", "meter v");
@@ -76,6 +88,27 @@ export class Mixer {
     row.append(fader, vu);
     s.append(cue, row);
     return s;
+  }
+
+  /** Roughly how loud deck d is on the master, 0..1 (fader × crossfader side). */
+  onAir(d: number) {
+    let x = Number(this.xfader.value);
+    if (this.reversed) x = 1 - x;
+    const side = d === 0 ? 1 - x : x;
+    return this.faderVal[d] * Math.min(1, side * 2);
+  }
+
+  /** Crossfader value that gives deck d alone. */
+  xfaderFull(d: number) {
+    return (d === 1) !== this.reversed ? 1 : 0;
+  }
+
+  getEq(d: number, band: number) {
+    return this.eqKnobs[d][band].get();
+  }
+
+  setFaderIfDown(d: number) {
+    if (this.faderVal[d] < 0.9) this.ctrls.get(`fader:${d}`)?.(1);
   }
 
   /** Set a channel trim in dB (auto-gain on load). */
@@ -141,7 +174,9 @@ export class Mixer {
       knob({ label: "MASTER", value: 0.8, max: 1, reset: 0.8, onChange: (v) => ctl({ t: "master", v: v * 1.25 }) }).el,
       knob({ label: "PHONES", value: 0.8, max: 1, reset: 0.8, onChange: (v) => ctl({ t: "phones", v: v * 1.25 }) }).el,
       knob({ label: "CUE/MIX", value: 0, reset: 0, small: true, onChange: (v) => ctl({ t: "cueMix", v }) }).el,
+      this.limLed,
     );
+    this.limLed.title = "Master limiter is catching peaks (Settings → Mixer)";
     return m;
   }
 
@@ -159,18 +194,21 @@ export class Mixer {
     this.xfader.max = "1";
     this.xfader.step = "0.001";
     this.xfader.value = "0.5";
-    this.xfader.addEventListener("input", () => ctl({ t: "xfader", v: Number(this.xfader.value) }));
+    this.xfader.addEventListener("input", () => {
+      this.onManualXfader();
+      ctl({ t: "xfader", v: Number(this.xfader.value) });
+    });
     this.xfader.addEventListener("dblclick", () => this.setXfader(0.5));
     this.xfader.addEventListener("pointerup", () => this.xfader.blur());
     const rev = el("button", "small rev", "REV");
     rev.title = "Reverse crossfader (hamster)";
-    let reversed = false;
     rev.addEventListener("click", () => {
-      reversed = !reversed;
-      rev.classList.toggle("on", reversed);
-      ctl({ t: "xfReverse", on: reversed });
+      this.reversed = !this.reversed;
+      rev.classList.toggle("on", this.reversed);
+      ctl({ t: "xfReverse", on: this.reversed });
     });
-    row.append(this.curve, this.xfader, rev);
+    this.autoBtn.title = "Auto-mix: beat-matched blend into the other deck, with a bass swap (length in Settings → Smart). Moving the crossfader cancels it.";
+    row.append(this.curve, this.xfader, rev, this.autoBtn);
     return row;
   }
 
@@ -185,9 +223,14 @@ export class Mixer {
     else this.ctrls.get(`${name}:${deck}`)?.(v);
   }
 
-  setXfader(v: number) {
+  setXfader(v: number, auto = false) {
+    if (!auto) this.onManualXfader();
     this.xfader.value = String(v);
     ctl({ t: "xfader", v });
+  }
+
+  limiting(db: number) {
+    this.limLed.classList.toggle("on", db < -0.5);
   }
 
   meters(levels: [number, number]) {

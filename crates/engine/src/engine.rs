@@ -1,4 +1,4 @@
-//! Real-time engine: owns the audio device and runs the mix in the audio callback.
+﻿//! Real-time engine: owns the audio device and runs the mix in the audio callback.
 //!
 //! Other threads talk to it only through a lock-free command queue and read
 //! its state from atomics, so the audio thread never blocks or allocates.
@@ -56,7 +56,7 @@ pub enum Ctl {
     Nudge { deck: usize, v: f64 },
     Sync { deck: usize, on: bool },
     Touch { deck: usize, on: bool },
-    /// Platter movement in seconds of audio (1 revolution = 1.8 s at 33⅓ rpm).
+    /// Platter movement in seconds of audio (1 revolution = 1.8 s at 33â…“ rpm).
     Scratch { deck: usize, sec: f64 },
     Gain { deck: usize, v: f32 },
     Eq { deck: usize, band: u8, v: f32 },
@@ -111,6 +111,12 @@ pub enum Ctl {
     FxOn { deck: usize, on: bool },
     FxAmount { deck: usize, v: f32 },
     FxBeats { deck: usize, v: f32 },
+    /// Stem level: 0 vocals, 1 drums, 2 bass, 3 melody; 0..1.
+    StemGain { deck: usize, stem: usize, v: f32 },
+    /// Soundboard timing: 0 = instant, 1 = next beat, 2 = next bar of the playing deck.
+    PadQuant { mode: u8 },
+    /// Master limiter on/off.
+    Limiter { on: bool },
 }
 
 pub enum Command {
@@ -177,6 +183,10 @@ pub struct Shared {
     pub rec_frames: AtomicU64,
     /// Audio callback time / buffer time (peak, decaying).
     pub dsp_load: AtomicF64,
+    /// Peak limiter gain reduction since the last snapshot, 0..1.
+    pub limit: Peak,
+    /// Pads waiting for the next beat / bar.
+    pub pads_pending: AtomicU32,
 }
 
 #[derive(Serialize)]
@@ -213,6 +223,9 @@ pub struct Snapshot {
     pub rec: Option<f64>,
     /// Audio processing load, 0..1 of the available time.
     pub dsp: f64,
+    /// Limiter gain reduction in dB (0 = not limiting).
+    pub limit_db: f32,
+    pub pads_pending: u32,
 }
 
 impl Shared {
@@ -246,6 +259,8 @@ impl Shared {
                 self.rec_frames.load(Relaxed) as f64 / self.sample_rate.load(Relaxed).max(1) as f64
             }),
             dsp: self.dsp_load.get(),
+            limit_db: { let g = 1.0 - self.limit.take(); if g < 0.999 { 20.0 * g.max(1e-3).log10() } else { 0.0 } },
+            pads_pending: self.pads_pending.load(Relaxed),
         }
     }
 }
@@ -272,7 +287,21 @@ struct Mix {
     trash: Producer<Arc<Track>>,
     rec: Producer<f32>,
     shared: Arc<Shared>,
+    pad_quant: u8,
+    pads_pending: u32,
+    limiter: bool,
+    lim_env: f32,
+    /// Lowest gain needed by any sample still inside the look-ahead, and how long to hold it.
+    lim_hold: f32,
+    lim_timer: usize,
+    lim_delay: Vec<f32>,
+    lim_idx: usize,
 }
+
+/// Limiter look-ahead in frames (~1.3 ms at 48 kHz).
+const LIM_LOOKAHEAD: usize = 64;
+/// Limiter ceiling, about -1 dBFS.
+const LIM_CEIL: f32 = 0.89;
 
 impl Mix {
     fn retire(&mut self, t: Option<Arc<Track>>) {
@@ -339,7 +368,16 @@ impl Mix {
             Ctl::Phones { v } => self.phones.target = v.clamp(0.0, 2.0),
             Ctl::CueMix { v } => self.cue_mix.target = v.clamp(0.0, 1.0),
             Ctl::CueRouting { mode } => self.routing = mode,
-            Ctl::PadTrigger { pad } if pad_ok(pad) => self.pads[pad].trigger(),
+            Ctl::PadTrigger { pad } if pad_ok(pad) => {
+                let p = &self.pads[pad];
+                // Gate pads and stopping a running loop act at once; the rest wait for the beat.
+                let wait = self.pad_quant > 0 && self.leader().is_some() && p.mode != PadMode::Gate && !(p.mode == PadMode::Loop && p.playing);
+                if wait {
+                    self.pads_pending |= 1 << pad;
+                } else {
+                    self.pads[pad].trigger();
+                }
+            }
             Ctl::PadRelease { pad } if pad_ok(pad) => self.pads[pad].release(),
             Ctl::PadVolume { pad, v } if pad_ok(pad) => self.pads[pad].volume.target = v.clamp(0.0, 2.0),
             Ctl::PadMode { pad, mode } if pad_ok(pad) => {
@@ -381,7 +419,30 @@ impl Mix {
             Ctl::FxOn { deck, on } if deck_ok(deck) => self.fx[deck].on = on,
             Ctl::FxAmount { deck, v } if deck_ok(deck) => self.fx[deck].amount = v.clamp(0.0, 1.0),
             Ctl::FxBeats { deck, v } if deck_ok(deck) => self.fx[deck].beats = v.clamp(1.0 / 16.0, 8.0),
+            Ctl::StemGain { deck, stem, v } if deck_ok(deck) && stem < 4 => self.decks[deck].stem_target[stem] = v.clamp(0.0, 1.0),
+            Ctl::PadQuant { mode } => {
+                self.pad_quant = mode.min(2);
+                if mode == 0 {
+                    self.fire_pending();
+                }
+            }
+            Ctl::Limiter { on } => self.limiter = on,
             _ => {}
+        }
+    }
+
+    /// The deck the soundboard follows: a playing deck with a tempo, preferring the sync master.
+    fn leader(&self) -> Option<usize> {
+        let ok = |d: &Deck| d.playing && d.bpm() > 0.0 && d.track.is_some();
+        (0..2).find(|&i| ok(&self.decks[i]) && !self.decks[i].sync).or_else(|| (0..2).find(|&i| ok(&self.decks[i])))
+    }
+
+    fn fire_pending(&mut self) {
+        let mut bits = std::mem::take(&mut self.pads_pending);
+        while bits != 0 {
+            let p = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            self.pads[p].trigger();
         }
     }
 
@@ -450,6 +511,8 @@ impl Mix {
 
     fn render_block<T: SizedSample + FromSample<f32>>(&mut self, out: &mut [T], n: usize, out_ch: usize) {
         let mut levels = [0f32; 2];
+        let leader = if self.pads_pending != 0 { self.leader() } else { None };
+        let beat_before = leader.map(|l| self.decks[l].beat_now());
         for d in 0..2 {
             let buf = &mut self.deck_buf[d][..n * 2];
             self.decks[d].render(buf, self.rate);
@@ -458,6 +521,20 @@ impl Mix {
             self.channels[d].process(buf);
             self.fx[d].process(buf, beat_sec as f32);
             levels[d] = buf.iter().fold(0f32, |m, v| m.max(v.abs()));
+        }
+        if self.pads_pending != 0 {
+            let fire = match (leader, beat_before) {
+                (Some(l), Some(b0)) => {
+                    let unit = if self.pad_quant == 2 { 4.0 } else { 1.0 };
+                    let b1 = self.decks[l].beat_now();
+                    // Crossed a beat (or bar) line during this block, or the deck jumped.
+                    (b1 / unit).floor() != (b0 / unit).floor() || (b1 - b0).abs() > 2.0
+                }
+                _ => true, // nothing playing any more: don't keep pads waiting
+            };
+            if fire {
+                self.fire_pending();
+            }
         }
         let pb = &mut self.pad_buf[..n * 2];
         pb.fill(0.0);
@@ -478,7 +555,35 @@ impl Mix {
             for c in 0..2 {
                 let a = self.deck_buf[0][i * 2 + c];
                 let b = self.deck_buf[1][i * 2 + c];
-                m[c] = soft_clip((a * fa + b * fb + self.pad_buf[i * 2 + c] * pv) * mv);
+                m[c] = (a * fa + b * fb + self.pad_buf[i * 2 + c] * pv) * mv;
+            }
+            if self.limiter {
+                // Look-ahead peak limiter: the gain starts falling before a peak arrives.
+                let pk = m[0].abs().max(m[1].abs());
+                let want = if pk > LIM_CEIL { LIM_CEIL / pk } else { 1.0 };
+                // Attack settles within the look-ahead (0.08/frame â‰ˆ 99% after 64 frames); release ~100 ms.
+                if want <= self.lim_hold {
+                    self.lim_hold = want;
+                    self.lim_timer = LIM_LOOKAHEAD;
+                } else if self.lim_timer > 0 {
+                    self.lim_timer -= 1;
+                } else {
+                    self.lim_hold = want;
+                }
+                let coef = if self.lim_hold < self.lim_env { 0.08 } else { 0.0002 };
+                self.lim_env += (self.lim_hold - self.lim_env) * coef;
+                let k = self.lim_idx * 2;
+                let delayed = [self.lim_delay[k], self.lim_delay[k + 1]];
+                self.lim_delay[k] = m[0];
+                self.lim_delay[k + 1] = m[1];
+                self.lim_idx = (self.lim_idx + 1) % LIM_LOOKAHEAD;
+                m = [delayed[0] * self.lim_env, delayed[1] * self.lim_env];
+                self.shared.limit.raise(1.0 - self.lim_env);
+            }
+            for c in 0..2 {
+                let a = self.deck_buf[0][i * 2 + c];
+                let b = self.deck_buf[1][i * 2 + c];
+                m[c] = soft_clip(m[c]);
                 if pfl_a {
                     cue[c] += a;
                 }
@@ -556,6 +661,7 @@ impl Mix {
             }
         }
         self.shared.pads_playing.store(bits, Relaxed);
+        self.shared.pads_pending.store(self.pads_pending, Relaxed);
     }
 }
 
@@ -854,6 +960,14 @@ fn new_mix(
         trash,
         rec,
         shared,
+        pad_quant: 0,
+        pads_pending: 0,
+        limiter: true,
+        lim_env: 1.0,
+        lim_hold: 1.0,
+        lim_timer: 0,
+        lim_delay: vec![0.0; LIM_LOOKAHEAD * 2],
+        lim_idx: 0,
     }
 }
 
@@ -918,27 +1032,7 @@ mod perf_tests {
         let (_ctx, crx) = RingBuffer::<Command>::new(16);
         let (ttx, _trx) = RingBuffer::<Arc<Track>>::new(16);
         let (rtx, rrx) = RingBuffer::<f32>::new(fs as usize * 2 * 4);
-        let mix = Mix {
-            rate: fs as f64,
-            decks: [Deck::default(), Deck::default()],
-            channels: [Channel::new(fs), Channel::new(fs)],
-            fx: [FxUnit::new(fs), FxUnit::new(fs)],
-            pads: (0..PADS).map(|_| Pad::default()).collect(),
-            xfader: Param::new(0.5),
-            curve: XfCurve::Smooth,
-            xf_reverse: false,
-            master: Param::new(0.8),
-            phones: Param::new(0.8),
-            cue_mix: Param::new(0.0),
-            pads_volume: Param::new(1.0),
-            routing: CueRouting::Off,
-            deck_buf: [vec![0.0; MAX_BLOCK * 2], vec![0.0; MAX_BLOCK * 2]],
-            pad_buf: vec![0.0; MAX_BLOCK * 2],
-            commands: crx,
-            trash: ttx,
-            rec: rtx,
-            shared: Arc::new(Shared::default()),
-        };
+        let mix = new_mix(fs as u32, 2, crx, ttx, rtx, Arc::new(Shared::default()));
         (mix, rrx)
     }
 
@@ -955,7 +1049,7 @@ mod perf_tests {
             })
             .collect();
         let analysis = Analysis { bpm: 124.0, first_beat: 0.1, ..Analysis::default() };
-        Arc::new(Track { samples, sample_rate: sr as u32, frames, title: String::new(), artist: String::new(), analysis })
+        Arc::new(Track { samples, sample_rate: sr as u32, frames, title: String::new(), artist: String::new(), analysis, stems: Default::default() })
     }
 
     /// Worst-case load: both decks playing off-speed with key lock, a loop, FX on
@@ -1000,5 +1094,72 @@ mod perf_tests {
         let worst_load = worst / (block as f64 / fs as f64);
         println!("rendered {secs} s in {el:.3} s: average DSP load {:.1}%, worst block {:.1}%", avg_load * 100.0, worst_load * 100.0);
         assert!(avg_load < 0.25, "average load too high for low-spec laptops");
+    }
+
+    #[test]
+    fn soundboard_pad_waits_for_the_next_beat() {
+        let fs = 44100.0;
+        let (mut m, _r) = offline_mix(fs);
+        let t = noise_track(10); // 124 BPM, first beat 0.1 s
+        m.decks[0].load(t);
+        m.decks[0].toggle_play();
+        m.pads[0].sound = Some(noise_track(1));
+        m.control(Ctl::PadQuant { mode: 1 });
+        let mut out = vec![0f32; 64 * 2];
+        // Run until just after a beat line, then press.
+        while m.decks[0].beat_now().rem_euclid(1.0) < 0.2 || m.decks[0].speed < 0.99 {
+            m.process(&mut out, 2);
+        }
+        m.control(Ctl::PadTrigger { pad: 0 });
+        assert!(!m.pads[0].playing, "pad must wait");
+        let start = m.decks[0].beat_now();
+        while !m.pads[0].playing {
+            m.process(&mut out, 2);
+            assert!(m.decks[0].beat_now() - start < 1.0, "fired late");
+        }
+        let at = m.decks[0].beat_now().rem_euclid(1.0);
+        // Fired within one 64-frame block after the beat line.
+        assert!(at < 64.0 / (fs as f64 * 60.0 / 124.0) + 1e-6, "fired at beat phase {at}");
+    }
+
+    #[test]
+    fn limiter_keeps_master_below_full_scale() {
+        let (mut m, _r) = offline_mix(44100.0);
+        let t = noise_track(4);
+        for d in 0..2 {
+            m.decks[d].load(t.clone());
+            m.decks[d].toggle_play();
+            m.channels[d].gain.target = 4.0; // trim way up: would clip hard
+        }
+        m.master.target = 2.0;
+        let mut out = vec![0f32; 256 * 2];
+        let mut peak = 0f32;
+        for i in 0..400 {
+            m.process(&mut out, 2);
+            if i > 20 {
+                peak = out.iter().fold(peak, |p, v| p.max(v.abs()));
+            }
+        }
+        assert!(peak <= 0.905, "peak {peak}");
+        assert!(m.shared.snapshot().limit_db < -3.0);
+    }
+
+    #[test]
+    fn muting_all_stems_silences_the_deck() {
+        let (mut m, _r) = offline_mix(44100.0);
+        let t = noise_track(3);
+        let st = crate::stems::separate(&t, |_| true).unwrap();
+        let _ = t.stems.set(st);
+        m.decks[0].load(t);
+        m.decks[0].toggle_play();
+        for s in 0..4 {
+            m.control(Ctl::StemGain { deck: 0, stem: s, v: 0.0 });
+        }
+        let mut buf = vec![0f32; 512];
+        for _ in 0..200 {
+            m.decks[0].render(&mut buf, 44100.0);
+        }
+        let peak = buf.iter().fold(0f32, |p, v| p.max(v.abs()));
+        assert!(peak < 1e-4, "peak {peak}");
     }
 }

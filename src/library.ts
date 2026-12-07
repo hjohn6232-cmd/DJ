@@ -1,6 +1,8 @@
 // Tracklists (playlists) and the track collection, with saved cue points and hot cues.
 import { invoke } from "@tauri-apps/api/core";
 import { ctl, DeckSnap, keyName, toast, TrackInfo } from "./api";
+import { settings } from "./settings";
+import { Energy, History, matches, parseKey, parseQuery, suggest } from "./smart";
 import { readStore, writeStore } from "./store";
 import { confirmBox, el, fmtTime, promptText, showMenu } from "./widgets";
 
@@ -28,6 +30,8 @@ export interface TrackMeta {
   grid?: { bpm: number; firstBeat: number } | null;
   /** "import" keeps a key that came from rekordbox instead of our detection. */
   keySource?: "import";
+  /** Hot cues were placed automatically once (don't do it again after the user clears them). */
+  autoCues?: boolean;
 }
 interface Playlist {
   id: string;
@@ -41,6 +45,10 @@ interface LibData {
 }
 
 const COLLECTION = "all";
+/** Virtual views in the sidebar. */
+const SUGGEST = "suggest";
+const HISTORY = "history";
+const VIRTUAL = [COLLECTION, SUGGEST, HISTORY];
 type SortKey = "title" | "artist" | "bpm" | "key" | "duration";
 /** Sort keys along the Camelot wheel (1A, 1B, 2A, …) so compatible keys sit together. */
 const camelotOrder = (k: number | undefined) => {
@@ -56,19 +64,6 @@ interface ImportResult {
   missing: number;
 }
 
-const NOTE_PC: Record<string, number> = { C: 0, "C#": 1, Db: 1, D: 2, "D#": 3, Eb: 3, E: 4, F: 5, "F#": 6, Gb: 6, G: 7, "G#": 8, Ab: 8, A: 9, "A#": 10, Bb: 10, B: 11 };
-/** "Am", "F#", "Ebm", "8A" -> 0..11 major / 12..23 minor, or -1. */
-export function parseKey(s: string): number {
-  s = (s || "").trim();
-  const cam = /^(d{1,2})([AB])$/i.exec(s);
-  if (cam) {
-    for (let k = 0; k < 24; k++) if (keyName(k)?.camelot === `${Number(cam[1])}${cam[2].toUpperCase()}`) return k;
-    return -1;
-  }
-  const m = /^([A-G][#b]?)s*(m|min|minor)?$/.exec(s);
-  if (!m || NOTE_PC[m[1]] == null) return -1;
-  return NOTE_PC[m[1]] + (m[2] ? 12 : 0);
-}
 
 const newId = () => Math.random().toString(36).slice(2, 10);
 
@@ -82,6 +77,12 @@ export class Library {
   private lastCueKey: (string | null)[] = [null, null];
   private loadedAt = [0, 0];
   private loadedPath: (string | null)[] = [null, null];
+  private energy: Energy = "keep";
+  private why = new Map<string, string>();
+  private histIdx = 0;
+  private viewBar = el("div", "lib-viewbar");
+  /** Set by main: the deck on air (its path and the tempo it plays at). */
+  nowPlaying: () => { path: string; bpm: number } | null = () => null;
 
   /** Set by main: load a path on a deck (null = pick a free deck). */
   onLoad: (deck: number | null, path: string) => void = () => {};
@@ -94,7 +95,7 @@ export class Library {
   private tbody = el("tbody");
   private scroller = el("div", "lib-scroll");
 
-  constructor(private root: HTMLElement) {
+  constructor(private root: HTMLElement, private history: History) {
     this.build();
   }
 
@@ -131,7 +132,8 @@ export class Library {
     const main = el("div", "lib-main");
     const bar = el("div", "lib-bar");
     this.searchEl.type = "search";
-    this.searchEl.placeholder = "Search title or artist…";
+    this.searchEl.placeholder = "Search… e.g. 128 8A, Am~, 120-126";
+    this.searchEl.title = "Words match title and artist. A number finds that BPM (±3 %, half/double too), 120-126 a range, 8A or Am a key, 8A~ every key that mixes with 8A.";
     this.searchEl.addEventListener("input", () => {
       this.search = this.searchEl.value.toLowerCase();
       this.renderTable();
@@ -150,7 +152,7 @@ export class Library {
       const r = imp.getBoundingClientRect();
       showMenu(r.left, r.bottom + 2, [
         { label: "rekordbox collection (XML)…", action: () => this.importFrom("rekordbox") },
-        { label: "Serato crates (Music\_Serato_)", action: () => this.importFrom("serato") },
+        { label: "Serato crates (Music\\_Serato_)", action: () => this.importFrom("serato") },
         { label: "Serato crates from another drive…", action: () => this.importFrom("serato-pick") },
       ]);
       e.stopPropagation();
@@ -183,7 +185,7 @@ export class Library {
     thead.append(hr);
     this.table.append(thead, this.tbody);
     this.scroller.append(this.table);
-    main.append(bar, this.scroller);
+    main.append(bar, this.viewBar, this.scroller);
     this.root.append(sideWrap, main);
   }
 
@@ -194,6 +196,11 @@ export class Library {
   }
 
   private listPaths(): string[] {
+    if (this.data.current === SUGGEST) return this.suggested();
+    if (this.data.current === HISTORY) {
+      const s = this.history.sessions[this.histIdx];
+      return s ? s.plays.map((p) => p.path).filter((p) => this.data.tracks[p]) : [];
+    }
     const pl = this.playlist();
     if (pl) return pl.paths.filter((p) => this.data.tracks[p]);
     return Object.values(this.data.tracks).sort((a, b) => a.added - b.added).map((t) => t.path);
@@ -202,10 +209,8 @@ export class Library {
   private visible(): string[] {
     let paths = this.listPaths();
     if (this.search) {
-      paths = paths.filter((p) => {
-        const t = this.data.tracks[p];
-        return t.title.toLowerCase().includes(this.search) || t.artist.toLowerCase().includes(this.search);
-      });
+      const q = parseQuery(this.search);
+      paths = paths.filter((p) => matches(this.data.tracks[p], q));
     }
     if (this.sort) {
       const { key, dir } = this.sort;
@@ -254,19 +259,28 @@ export class Library {
       items.push(it);
     };
     mk(COLLECTION, "All tracks", Object.keys(this.data.tracks).length, null);
+    mk(SUGGEST, "★ Suggested next", this.nowPlaying() ? this.suggested().length : 0, null);
+    mk(HISTORY, "History", this.history.current.plays.length, null);
     for (const p of this.data.playlists) mk(p.id, p.name, p.paths.length, p);
     this.side.replaceChildren(...items);
   }
 
   private renderTable() {
     const pl = this.playlist();
-    this.titleEl.textContent = pl ? pl.name : "All tracks";
+    const cur = this.data.current;
+    this.titleEl.textContent = pl ? pl.name : cur === SUGGEST ? "Suggested next" : cur === HISTORY ? "History" : "All tracks";
+    this.renderViewBar();
     const paths = this.visible();
     this.countEl.textContent = `${paths.length} track${paths.length === 1 ? "" : "s"}`;
     const rows = paths.map((p, i) => this.row(p, i));
     if (rows.length === 0) {
       const tr = el("tr", "empty");
-      const td = el("td", "", this.search ? "No matches." : "Empty. Use “+ Add files”, “+ Add folder”, or drop files and folders here.");
+      const empty =
+        this.search ? "No matches."
+        : cur === SUGGEST ? (this.nowPlaying() ? "Nothing in your library mixes well with this track. Add more tracks or let the analysis finish." : "Play a track and its best next tracks show up here: matching key (Camelot) and tempo.")
+        : cur === HISTORY ? "Tracks you play for 20 seconds or more are listed here."
+        : "Empty. Use “+ Add files”, “+ Add folder”, or drop files and folders here.";
+      const td = el("td", "", empty);
       td.colSpan = 8;
       tr.append(td);
       rows.push(tr);
@@ -286,6 +300,8 @@ export class Library {
     num.title = "Drag to reorder, or drop onto a deck";
     const title = el("td", "c-title", t.title);
     title.title = path;
+    const why = this.data.current === SUGGEST ? this.why.get(path) : undefined;
+    if (why) title.append(el("span", "why", why));
     const artist = el("td", "c-artist", t.artist);
     const b = shownBpm(t);
     const bpm = el("td", "c-bpm", t.analyzed ? (b > 0 ? b.toFixed(1) : "—") : "…");
@@ -407,7 +423,7 @@ export class Library {
       return { kind: "deck", deck: d, el: document.getElementById(`deck-${d}`)! };
     }
     const item = at?.closest<HTMLElement>(".lib-item");
-    if (item && item.dataset.list !== COLLECTION && item.dataset.list !== this.data.current) {
+    if (item && !VIRTUAL.includes(item.dataset.list!) && item.dataset.list !== this.data.current) {
       return { kind: "list", id: item.dataset.list!, el: item };
     }
     const row = at?.closest<HTMLElement>("tr[data-path]");
@@ -543,6 +559,74 @@ export class Library {
     toast(msg, 7000);
   }
 
+  // ---------- smart views ----------
+
+  private suggested(): string[] {
+    const now = this.nowPlaying();
+    const cur = now && this.data.tracks[now.path];
+    this.why.clear();
+    if (!cur) return [];
+    const all = Object.values(this.data.tracks).filter((t) => t.analyzed);
+    const avoid = new Set([...this.history.playedPaths(), ...this.loadedPath.filter((p): p is string => !!p)]);
+    return suggest(all, cur, now.bpm, this.energy, avoid).map((s) => {
+      this.why.set(s.t.path, s.why);
+      return s.t.path;
+    });
+  }
+
+  /** Call when the track on air changes, so the suggestions follow it. */
+  refreshSuggestions() {
+    this.renderSide();
+    if (this.data.current === SUGGEST || this.data.current === HISTORY) this.renderTable();
+  }
+
+  private renderViewBar() {
+    const cur = this.data.current;
+    this.viewBar.replaceChildren();
+    this.viewBar.hidden = cur !== SUGGEST && cur !== HISTORY;
+    if (cur === SUGGEST) {
+      this.viewBar.append(el("span", "hint", "Energy:"));
+      for (const [v, l, tip] of [["down", "↓ Calm down", "Slower, softer, counter-clockwise on the wheel"], ["keep", "= Keep", "Same feel"], ["up", "↑ Lift", "Faster, louder, +1/+2 on the wheel"]] as const) {
+        const b = el("button", "small" + (this.energy === v ? " on" : ""), l);
+        b.title = tip;
+        b.addEventListener("click", () => {
+          this.energy = v;
+          this.renderTable();
+        });
+        this.viewBar.append(b);
+      }
+    } else if (cur === HISTORY) {
+      const sel = el("select");
+      this.history.sessions.forEach((s, i) => {
+        if (i === 0 || s.plays.length) sel.add(new Option(`${i === 0 ? "This set" : new Date(s.start).toLocaleString()} (${s.plays.length})`, String(i)));
+      });
+      sel.value = String(this.histIdx);
+      sel.addEventListener("change", () => {
+        this.histIdx = Number(sel.value);
+        this.renderTable();
+      });
+      const copy = el("button", "small", "Copy setlist");
+      copy.title = "Copy the track list with times, ready to paste into a post or description";
+      copy.addEventListener("click", async () => {
+        const s = this.history.sessions[this.histIdx];
+        if (!s?.plays.length) return toast("Nothing played yet.");
+        await navigator.clipboard.writeText(History.text(s));
+        toast("Setlist copied.");
+      });
+      const toList = el("button", "small ghost", "Save as tracklist");
+      toList.addEventListener("click", () => {
+        const s = this.history.sessions[this.histIdx];
+        if (!s?.plays.length) return toast("Nothing played yet.");
+        const pl = { id: newId(), name: `Set ${new Date(s.start).toLocaleDateString()}`, paths: [...new Set(s.plays.map((p) => p.path))] };
+        this.data.playlists.push(pl);
+        this.save();
+        this.renderSide();
+        toast(`Saved as “${pl.name}”.`);
+      });
+      this.viewBar.append(sel, copy, toList);
+    }
+  }
+
   // ---------- background analysis ----------
 
   private enqueue(path: string) {
@@ -600,6 +684,14 @@ export class Library {
     if (t.cue !== null) ctl({ t: "cueSet", deck, sec: t.cue });
     t.hotcues.forEach((h, idx) => h !== null && ctl({ t: "hotCueSet", deck, idx, sec: h }));
     if (t.grid) ctl({ t: "grid", deck, bpm: t.grid.bpm, beat: t.grid.firstBeat });
+    // Automatic hot cues on the song sections, once per track and only if it has none.
+    if (settings.autoCues && !t.autoCues && t.hotcues.every((h) => h === null) && info.phrases?.length > 1) {
+      t.autoCues = true;
+      info.phrases.slice(0, HOTCUES).forEach(([sec], idx) => {
+        t.hotcues[idx] = Math.round(sec * 1000) / 1000;
+        ctl({ t: "hotCueSet", deck, idx, sec });
+      });
+    }
     this.loadedAt[deck] = performance.now();
     this.lastCueKey[deck] = null;
     this.loadedPath[deck] = path;

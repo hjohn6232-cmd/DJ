@@ -12,7 +12,7 @@
       <div class="brand">Open<span>Deck</span></div>
       <div class="status" id="audio-status">Starting audio…</div>
       <div class="rec-box">
-        <button class="ghost rec" id="btn-rec" title="Record the master output to a WAV file in MusicOpenDeck Recordings">● REC</button>
+        <button class="ghost rec" id="btn-rec" title="Record the master output to a WAV file in Music\OpenDeck Recordings">● REC</button>
         <span class="rec-time" id="rec-time"></span>
         <button class="ghost small" id="btn-recdir" title="Open the recordings folder">📁</button>
       </div>
@@ -52,6 +52,11 @@
           <button class="small ghost" id="sb-saveas" title="Copy these pads into a new preset">Save as…</button>
           <button class="small ghost" id="sb-delete" title="Delete the selected preset">Delete</button>
           <small class="sb-hint">Click or press <kbd>1</kbd>–<kbd>8</kbd>, <kbd>Shift</kbd>+<kbd>1</kbd>–<kbd>8</kbd> · right-click a pad to set it up</small>
+          <select id="sb-quant" title="Pad timing: fire at once, or wait for the next beat / bar of the playing deck">
+            <option value="0">Instant</option>
+            <option value="1">On beat</option>
+            <option value="2">On bar</option>
+          </select>
           <div class="knob-slot" id="sb-vol"></div>
           <button class="small ghost" id="sb-stop">Stop all</button>
         </div>
@@ -82,11 +87,12 @@
           <tr><td>Beat jump −4 / +4</td><td><kbd>D</kbd> <kbd>F</kbd></td><td><kbd>H</kbd> <kbd>J</kbd></td></tr>
           <tr><td>FX on / off</td><td><kbd>C</kbd></td><td><kbd>N</kbd></td></tr>
           <tr><td>Crossfader left / centre / right</td><td colspan="2"><kbd>←</kbd> <kbd>↓</kbd> <kbd>→</kbd></td></tr>
+          <tr><td>Auto-mix to the other deck (again = stop)</td><td colspan="2"><kbd>T</kbd></td></tr>
           <tr><td>Soundboard pads 1–8 / 9–16</td><td colspan="2"><kbd>1</kbd>–<kbd>8</kbd> / <kbd>Shift</kbd>+<kbd>1</kbd>–<kbd>8</kbd></td></tr>
           <tr><td>Load selected track to deck A / B</td><td colspan="2"><kbd>Shift</kbd>+<kbd>←</kbd> / <kbd>Shift</kbd>+<kbd>→</kbd></td></tr>
           <tr><td>Move selection in tracklist</td><td colspan="2"><kbd>Shift</kbd>+<kbd>↑</kbd> / <kbd>Shift</kbd>+<kbd>↓</kbd></td></tr>
         </table>
-        <p class="hint">Pads: click the mode button (CUES / LOOP / ROLL / JUMP) to switch what the 8 pads do. ROLL loops only while held and the track carries on underneath. Click the BPM number in time to tap the tempo; GRID ▾ fixes the beat grid, shifts or matches the key. SLIP makes scratches and loops return to where the track would have been. Q snaps cues, loops and jumps to the beat. ● REC saves the mix to MusicOpenDeck Recordings. Controllers: ⚙ Settings → Controller.</p>
+        <p class="hint">Pads: click the mode button (CUES / LOOP / ROLL / JUMP) to switch what the 8 pads do. ROLL loops only while held and the track carries on underneath. Click the BPM number in time to tap the tempo; GRID ▾ fixes the beat grid, shifts or matches the key. SLIP makes scratches and loops return to where the track would have been. Q snaps cues, loops and jumps to the beat. ● REC saves the mix to Music\OpenDeck Recordings, with a .cue sheet and a .txt setlist of the tracks you played. Controllers: ⚙ Settings → Controller.</p>
         <p class="hint">Drag the platter to scratch. Click an empty hot cue to set it, right-click to clear it. Drop files or folders onto a deck, a pad or the tracklist. Double-click a knob or fader to reset it.</p>
         <menu><button class="ghost">Close</button></menu>
       </form>

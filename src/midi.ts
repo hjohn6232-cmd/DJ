@@ -68,6 +68,10 @@ for (const d of [0, 1]) {
   add(g, `eq1:${d}`, "EQ mid", "abs");
   add(g, `eq0:${d}`, "EQ low", "abs");
   add(g, `filter:${d}`, "Filter", "abs");
+  add(g, `stemVocals:${d}`, "Stem: vocals on/off");
+  add(g, `stemDrums:${d}`, "Stem: drums on/off");
+  add(g, `stemBass:${d}`, "Stem: bass on/off");
+  add(g, `stemMelody:${d}`, "Stem: melody on/off");
   add(g, `fader:${d}`, "Channel fader", "abs");
 }
 add("Mixer & browse", "xfader", "Crossfader", "abs");
@@ -163,7 +167,7 @@ function ledState(id: string): boolean | null {
   const deck = t.decks[Number(ds)];
   if (!deck) return null;
   const s = deck.snap;
-  const m = /^(pad|hotcue)(d)$/.exec(name);
+  const m = /^(pad|hotcue)(\d)$/.exec(name);
   if (m) {
     const i = Number(m[2]);
     if (m[1] === "hotcue" || deck.mode === "cues") return s.hotcues[i] != null;
@@ -183,6 +187,10 @@ function ledState(id: string): boolean | null {
     case "modeJump": return deck.mode === "jump";
     case "fxOn": return t.mixer.isFx(Number(ds));
     case "pfl": return t.mixer.isPfl(Number(ds));
+    case "stemVocals": return deck.stemOn[0];
+    case "stemDrums": return deck.stemOn[1];
+    case "stemBass": return deck.stemOn[2];
+    case "stemMelody": return deck.stemOn[3];
   }
   return null;
 }
@@ -360,6 +368,10 @@ function button(id: string, down: boolean) {
     case "spin": return ctl({ t: "spinback", deck: d });
     case "fxOn": return t.mixer.toggleFx(d);
     case "pfl": return t.mixer.togglePfl(d);
+    case "stemVocals": return deck.toggleStem(0);
+    case "stemDrums": return deck.toggleStem(1);
+    case "stemBass": return deck.toggleStem(2);
+    case "stemMelody": return deck.toggleStem(3);
     case "browseUp": return t.library.moveSelection(-1);
     case "browseDown": return t.library.moveSelection(1);
   }

@@ -19,14 +19,15 @@ Free, open-source DJ software for Windows. Lightweight enough for 4 GB / Core i3
 - Crash recovery: restores your decks after a crash
 - Plays MP3, FLAC, WAV, AAC/M4A, OGG from local files
 
-## Ideas (Phase 4)
-- **Stems**: mute or fade vocals / drums / bass / melody per deck (offline separation, cached per track)
-- Harmonic "play next" suggestions (compatible key + BPM, energy up/down)
-- Auto-transition: beat-matched crossfade over a chosen number of bars, for breaks or practice
-- Phrase detection (16/32-bar sections) with auto hot cues at intro, drop and outro
-- Beat-synced soundboard pads (fire on the next beat or bar)
-- Set history and a setlist export (text / CUE sheet for the recording)
-- Smart limiter on the master output to stop clipping
+## Smart features
+- **Stems**: mute or solo vocals / drums / bass / melody per deck (VOC DRUM BASS MEL under each deck). Uses built-in signal processing, not an AI model, so there is nothing to download and a track splits in seconds
+- **Suggested next**: tracks that mix well with the one on air (Camelot key + tempo), with an energy choice: calm down, keep, lift
+- **Smart search**: `128 8A`, `Am~` (every key that mixes with Am), `120-126 house`
+- **Auto hot cues**: Intro, Drop, Break and Outro found on the phrase grid, labelled on the pads
+- **Auto-mix** (AUTO ⇄ or <kbd>T</kbd>): beat-matched blend over 8/16/32 bars with a bass swap
+- **Beat-synced soundboard**: pads can wait for the next beat or bar
+- **Set history**: every track you play; copy the setlist or save it as a tracklist; recordings get a .cue sheet and a .txt setlist
+- **Master limiter**: stops clipping on the master and in recordings (LIM lights up when it works)
 
 ## Build from source
 Requirements: Windows 10/11, [Node.js](https://nodejs.org) 20+, [Rust](https://rustup.rs) (stable, MSVC) and Visual Studio Build Tools with the C++ workload.

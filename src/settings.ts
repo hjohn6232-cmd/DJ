@@ -38,6 +38,13 @@ export interface Settings {
   // Mixer
   xfCurve: "smooth" | "dipless" | "scratch";
   eqKill: boolean;
+  limiter: boolean;
+  // Smart
+  autoStems: boolean;
+  autoCues: boolean;
+  padQuant: number;
+  transitionBars: number;
+  autoMixStop: boolean;
 }
 
 export const DEFAULTS: Settings = {
@@ -70,6 +77,12 @@ export const DEFAULTS: Settings = {
   showKeyHints: true,
   xfCurve: "smooth",
   eqKill: true,
+  limiter: true,
+  autoStems: false,
+  autoCues: true,
+  padQuant: 0,
+  transitionBars: 16,
+  autoMixStop: true,
 };
 
 /** Live settings object; modules read it directly. */
@@ -173,6 +186,17 @@ const SECTIONS: Section[] = [
     fields: [
       { key: "xfCurve", label: "Crossfader curve", kind: "select", options: [["smooth", "Smooth (blends)"], ["dipless", "Dipless"], ["scratch", "Scratch (sharp cut)"]] },
       { key: "eqKill", label: "EQ knobs kill fully at minimum", kind: "toggle", hint: "Off: minimum is −26 dB instead of silence." },
+      { key: "limiter", label: "Master limiter", kind: "toggle", hint: "Catches peaks before they clip, so the master and recordings never distort. LIM lights up when it works." },
+    ],
+  },
+  {
+    title: "Smart",
+    fields: [
+      { key: "autoCues", label: "Automatic hot cues", kind: "toggle", hint: "Tracks without hot cues get them on Intro, Drop, Break and Outro, found from the beat grid." },
+      { key: "autoStems", label: "Prepare stems on load", kind: "toggle", hint: "Splits each loaded track into vocals, drums, bass and melody in the background (10–25 s, about 3× the track's memory). Off: stems are prepared the first time you press a stem button." },
+      { key: "padQuant", label: "Soundboard timing", kind: "select", hint: "Pads wait for the next beat or bar of the playing deck.", options: [["0", "Instant"], ["1", "Next beat"], ["2", "Next bar"]] },
+      { key: "transitionBars", label: "Auto-mix length", kind: "select", options: [["8", "8 bars"], ["16", "16 bars"], ["32", "32 bars"]] },
+      { key: "autoMixStop", label: "Auto-mix pauses the old track", kind: "toggle" },
     ],
   },
   {

@@ -1,12 +1,12 @@
-//! Key lock / key shift: WSOLA time-stretch.
+﻿//! Key lock / key shift: WSOLA time-stretch.
 //!
 //! Grains of the source are read at the wanted pitch and overlap-added with a
-//! Hann window. Each grain's start is nudged (within ±SEARCH frames) to where
+//! Hann window. Each grain's start is nudged (within Â±SEARCH frames) to where
 //! it best continues the previous grain, which avoids most phasing artefacts.
 //! Cheap enough for low-end laptops: about 2 interpolated reads per output
 //! sample plus a small decimated correlation search per grain.
 
-use crate::track::Track;
+use crate::track::Frames;
 
 /// Grain length in output frames (~43 ms at 48 kHz).
 const GRAIN: usize = 2048;
@@ -46,9 +46,9 @@ impl Stretcher {
     }
 
     /// Next output frame. `pos` is the deck playhead in source frames and
-    /// `step` the source frames read per output frame (pitch × rate ratio).
+    /// `step` the source frames read per output frame (pitch Ã— rate ratio).
     #[inline]
-    pub fn next(&mut self, track: &Track, pos: f64, step: f64) -> (f32, f32) {
+    pub fn next<S: Frames>(&mut self, track: &S, pos: f64, step: f64) -> (f32, f32) {
         if self.out_idx >= HOP {
             self.grain(track, pos, step);
         }
@@ -57,7 +57,7 @@ impl Stretcher {
         (self.acc[i], self.acc[i + 1])
     }
 
-    fn grain(&mut self, track: &Track, pos: f64, step: f64) {
+    fn grain<S: Frames>(&mut self, track: &S, pos: f64, step: f64) {
         // Slide the accumulator by one hop.
         self.acc.copy_within(HOP * 2.., 0);
         self.acc[GRAIN..].fill(0.0);
@@ -80,7 +80,7 @@ impl Stretcher {
 
     /// Offset (source frames) for which the grain at `nominal` best matches the
     /// natural continuation of the previous grain. Decimated for speed.
-    fn best_offset(&self, track: &Track, natural: f64, nominal: f64, step: f64) -> isize {
+    fn best_offset<S: Frames>(&self, track: &S, natural: f64, nominal: f64, step: f64) -> isize {
         const PTS: usize = 96;
         let stride = HOP as f64 * step / PTS as f64;
         let mono = |p: f64| {
@@ -112,6 +112,7 @@ impl Stretcher {
 mod tests {
     use super::*;
     use crate::analysis::Analysis;
+    use crate::track::Track;
 
     /// A 440 Hz tone stretched to 80% speed must stay at 440 Hz (key lock).
     #[test]
@@ -124,7 +125,7 @@ mod tests {
             samples.push(v);
             samples.push(v);
         }
-        let t = Track { samples, sample_rate: sr as u32, frames, title: String::new(), artist: String::new(), analysis: Analysis::default() };
+        let t = Track { samples, sample_rate: sr as u32, frames, title: String::new(), artist: String::new(), analysis: Analysis::default(), stems: Default::default() };
         let mut s = Stretcher::default();
         let mut pos = sr as f64 * 0.5;
         let mut out = Vec::new();

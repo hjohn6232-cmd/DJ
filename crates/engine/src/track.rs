@@ -25,6 +25,64 @@ pub struct Track {
     pub title: String,
     pub artist: String,
     pub analysis: Analysis,
+    /// Vocals / drums / bass, filled in by a background thread when stems are prepared.
+    pub stems: std::sync::OnceLock<crate::stems::Stems>,
+}
+
+/// Anything that can be read like a track (the track itself, or a stem mix of it).
+pub trait Frames {
+    fn frame(&self, i: isize) -> (f32, f32);
+
+    /// 4-point Hermite interpolation: smooth at any speed, including scratching.
+    #[inline]
+    fn frame_at(&self, pos: f64) -> (f32, f32) {
+        let i = pos.floor();
+        let t = (pos - i) as f32;
+        let i = i as isize;
+        let (a0, b0) = self.frame(i - 1);
+        let (a1, b1) = self.frame(i);
+        let (a2, b2) = self.frame(i + 1);
+        let (a3, b3) = self.frame(i + 2);
+        (hermite(a0, a1, a2, a3, t), hermite(b0, b1, b2, b3, t))
+    }
+}
+
+impl Frames for Track {
+    #[inline]
+    fn frame(&self, i: isize) -> (f32, f32) {
+        Track::frame(self, i)
+    }
+}
+
+/// A track played with per-stem gains: melody is whatever the other three stems leave,
+/// so with every gain at 1 this is exactly the original track.
+pub struct StemMix<'a> {
+    pub track: &'a Track,
+    pub stems: &'a crate::stems::Stems,
+    /// vocals, drums, bass, melody
+    pub gains: [f32; 4],
+}
+
+impl Frames for StemMix<'_> {
+    #[inline]
+    fn frame(&self, i: isize) -> (f32, f32) {
+        if i < 0 || i as usize >= self.track.frames {
+            return (0.0, 0.0);
+        }
+        let (l, r) = self.track.frame(i);
+        let k = i as usize * 2;
+        const S: f32 = 1.0 / 32768.0;
+        let gm = self.gains[3];
+        let (mut ol, mut or) = (l * gm, r * gm);
+        for (p, g) in self.stems.parts.iter().zip(&self.gains[..3]) {
+            let d = (g - gm) * S;
+            if d != 0.0 && k + 1 < p.len() {
+                ol += p[k] as f32 * d;
+                or += p[k + 1] as f32 * d;
+            }
+        }
+        (ol, or)
+    }
 }
 
 impl Track {
@@ -171,6 +229,6 @@ pub fn decode_file(path: &Path, analyze: bool) -> Result<Track, String> {
         frames,
         title: title.filter(|t| !t.trim().is_empty()).unwrap_or(fallback_title),
         artist: artist.unwrap_or_default(),
-        analysis,
+        analysis, stems: Default::default()
     })
 }

@@ -15,11 +15,13 @@ pub struct Analysis {
     pub key: i8,
     /// Gain that brings the track to a common loudness (auto-gain), in dB.
     pub gain_db: f32,
+    /// Song sections found from the beat grid: (seconds, label).
+    pub phrases: Vec<(f64, &'static str)>,
 }
 
 impl Default for Analysis {
     fn default() -> Self {
-        Self { waveform: Vec::new(), bpm: 0.0, first_beat: 0.0, key: -1, gain_db: 0.0 }
+        Self { waveform: Vec::new(), bpm: 0.0, first_beat: 0.0, key: -1, gain_db: 0.0, phrases: Vec::new() }
     }
 }
 
@@ -69,7 +71,8 @@ pub fn analyze(samples: &[i16], sample_rate: u32) -> Analysis {
     let (bpm, first_beat) = detect_tempo(&onset, fps).unwrap_or((0.0, 0.0));
     let key = crate::key::detect_key(samples, sample_rate);
     let gain_db = loudness_gain(samples, sample_rate);
-    Analysis { waveform, bpm, first_beat, key, gain_db }
+    let phrases = phrases(&waveform, sample_rate, bpm, first_beat);
+    Analysis { waveform, bpm, first_beat, key, gain_db, phrases }
 }
 
 /// Target level for auto-gain: loud sections (95th percentile of 50 ms RMS) at about -11 dBFS.
@@ -182,4 +185,86 @@ fn detect_tempo(onset: &[f32], fps: f64) -> Option<(f64, f64)> {
         phase += 0.25;
     }
     Some((bpm, best_phase / fps))
+}
+
+/// Find song sections on 8-bar phrase lines: the intro, drops (the beat comes in
+/// after a quieter part), breakdowns (the low end drops out) and the outro.
+/// Uses the 3-band waveform, so it costs next to nothing.
+pub fn phrases(waveform: &[u8], sample_rate: u32, bpm: f64, first_beat: f64) -> Vec<(f64, &'static str)> {
+    if bpm <= 0.0 || waveform.len() < 8 {
+        return vec![];
+    }
+    let bin_sec = BIN as f64 / sample_rate as f64;
+    let bins = waveform.len() / 4;
+    let bar = 4.0 * 60.0 / bpm;
+    let phrase = 8.0 * bar;
+    let duration = bins as f64 * bin_sec;
+    // Mean (low, overall) energy per 8-bar block.
+    let mut blocks: Vec<(f32, f32)> = vec![];
+    let mut t = first_beat;
+    while t + phrase * 0.5 < duration {
+        let (b0, b1) = ((t / bin_sec) as usize, (((t + phrase) / bin_sec) as usize).min(bins));
+        let n = (b1 - b0).max(1) as f32;
+        let (mut lo, mut all) = (0f32, 0f32);
+        for b in b0..b1 {
+            lo += waveform[b * 4 + 1] as f32;
+            all += waveform[b * 4] as f32;
+        }
+        blocks.push((lo / n, all / n));
+        t += phrase;
+    }
+    if blocks.len() < 2 {
+        return vec![(first_beat, "Intro")];
+    }
+    let max_lo = blocks.iter().map(|b| b.0).fold(1e-3, f32::max);
+    let max_all = blocks.iter().map(|b| b.1).fold(1e-3, f32::max);
+    // A block is "full" when both the kick/bass and the overall level are high.
+    let full: Vec<bool> = blocks.iter().map(|b| b.0 >= 0.62 * max_lo && b.1 >= 0.55 * max_all).collect();
+    let mut found: Vec<(f64, &'static str, f32)> = vec![];
+    let n = blocks.len();
+    for j in 1..n {
+        let change = (blocks[j].0 - blocks[j - 1].0).abs() / max_lo;
+        if full[j] == full[j - 1] || change < 0.12 {
+            continue;
+        }
+        let at = first_beat + j as f64 * phrase;
+        let label = if full[j] {
+            "Drop"
+        } else if j as f64 >= n as f64 * 0.6 && full[j..].iter().all(|f| !f) {
+            "Outro"
+        } else {
+            "Break"
+        };
+        found.push((at, label, change));
+    }
+    // Keep the strongest 7 changes, then put them back in time order after the intro.
+    found.sort_by(|a, b| b.2.total_cmp(&a.2));
+    found.truncate(7);
+    found.sort_by(|a, b| a.0.total_cmp(&b.0));
+    std::iter::once((first_beat, "Intro")).chain(found.into_iter().map(|(t, l, _)| (t, l))).collect()
+}
+
+#[cfg(test)]
+mod phrase_tests {
+    use super::*;
+
+    #[test]
+    fn finds_intro_drop_break_outro() {
+        // 120 BPM: a bar is 2 s, a phrase 16 s. Blocks: quiet, full, full, break, full, full, quiet, quiet.
+        let sr = 44100;
+        let bin_sec = BIN as f64 / sr as f64;
+        let pattern = [false, true, true, false, true, true, false, false];
+        let bins = (pattern.len() as f64 * 16.0 / bin_sec) as usize;
+        let mut w = vec![0u8; bins * 4];
+        for b in 0..bins {
+            let blk = ((b as f64 * bin_sec) / 16.0) as usize;
+            let on = pattern[blk.min(pattern.len() - 1)];
+            w[b * 4] = if on { 200 } else { 90 };
+            w[b * 4 + 1] = if on { 220 } else { 30 };
+        }
+        let p = phrases(&w, sr, 120.0, 0.0);
+        let labels: Vec<_> = p.iter().map(|x| x.1).collect();
+        assert_eq!(labels, ["Intro", "Drop", "Break", "Drop", "Outro"]);
+        assert!((p[1].0 - 16.0).abs() < 1e-6 && (p[4].0 - 96.0).abs() < 1e-6, "{p:?}");
+    }
 }

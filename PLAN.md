@@ -115,6 +115,21 @@ Not done / honest gaps:
 - The library is stored as JSON, not SQLite. That's fine up to about 20k tracks; switch if it gets slow.
 - Serato hot cues (stored inside the audio file tags) are not imported.
 
-## 7. Phase 4 — ideas queued (not scheduled)
-- **Stems** (requested): per-deck vocals / drums / bass / melody mute and faders. To stay usable on a 4 GB i3 laptop, separate offline in the background (ONNX Demucs-class model), cache the 4 stems per track to disk, then play them in sync in the engine. Expect a few minutes per track on an i3.
-- See the README "Ideas" list for the other smart features.
+### 2026-12-07: Smart features
+Done:
+- **Stems:** per-deck vocals / drums / bass / melody mute and solo (click / right-click), MIDI-learnable with LEDs. Separation is DSP, not a neural net: harmonic/percussive split (median filtering on a 2048-point STFT), a bass band, and a centre-channel voice band. It runs in the background the first time you press a stem button, or on load if that setting is on. About 10 s for a 5-minute track on the dev laptop; expect 15–25 s on an i3. Stems stay in RAM while the track is loaded (about 3× the track's memory). Gains glide so mutes don't click. With all stems on, the output is exactly the original.
+- **Phrases + auto hot cues:** 8-bar blocks from the 3-band waveform give Intro, Drop, Break and Outro. Cues are placed once, only on tracks without hot cues, and labelled on the pads. Ticks show on the overview.
+- **Suggested next / smart search:** Camelot + tempo (half/double) scoring, with energy keep / up / down. Tracks already played sink. Search understands a BPM, BPM ranges, keys and "compatible keys" (`8A~`).
+- **Auto-mix:** syncs the incoming deck, starts it on the next bar and crossfades with a smoothstep. It swaps the bass halfway, then pauses the old deck. Touching the crossfader cancels it.
+- **Beat-synced soundboard:** quantized in the engine (Instant / beat / bar of the playing deck). Gate pads and stopping a loop stay instant.
+- **History:** a track counts after 20 s on air (fader + crossfader). The last 60 sets are kept and can be copied as text. A .cue and a .txt are written next to each recording.
+- **Master limiter:** 64-sample look-ahead peak limiter at −1 dBFS before the soft clipper; on by default.
+
+Honest limits:
+- Stem quality is "lite": centred synths and pads can leak into vocals, and reverb tails split oddly. A neural model (Demucs-class) would be cleaner, but it needs a large download and takes minutes per track on an i3.
+- Phrase detection is energy-based. Tracks without clear drops get fewer cues.
+- Auto-mix and the stems UI are tested by type-check and engine tests only. Try them by hand.
+
+## 7. Phase 4: ideas queued (not scheduled)
+- **Neural stems** (optional upgrade): an ONNX Demucs-class model for cleaner separation, cached to disk.
+- Phrase-aware auto-mix: start the blend so the incoming intro meets the outgoing outro.
