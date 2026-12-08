@@ -1,6 +1,7 @@
 // Tracklists (playlists) and the track collection, with saved cue points and hot cues.
 import { invoke } from "@tauri-apps/api/core";
 import { ctl, DeckSnap, keyName, toast, TrackInfo } from "./api";
+import { prepareNeural } from "./neural";
 import { settings } from "./settings";
 import { Energy, History, matches, parseKey, parseQuery, suggest } from "./smart";
 import { readStore, writeStore } from "./store";
@@ -251,6 +252,7 @@ export class Library {
           showMenu(e.clientX, e.clientY, [
             { label: "Rename…", action: () => this.renamePlaylist(pl) },
             { label: "Duplicate", action: () => this.duplicatePlaylist(pl) },
+            ...(settings.stemEngine === "neural" ? [{ label: "Prepare AI stems", action: () => prepareNeural(pl.paths) }] : []),
             "-",
             { label: "Delete tracklist", danger: true, action: () => this.deletePlaylist(pl) },
           ]);
@@ -340,6 +342,7 @@ export class Library {
         ...(others.length ? ["-" as const] : []),
         { label: "Clear saved cues", action: () => this.clearCues(path) },
         { label: "Re-analyse BPM", action: () => this.reanalyse(path) },
+        ...(settings.stemEngine === "neural" ? [{ label: "Prepare AI stems", action: () => prepareNeural([path]) }] : []),
         "-",
         this.playlist()
           ? { label: "Remove from this tracklist", danger: true, action: () => this.removeFromPlaylist(path) }

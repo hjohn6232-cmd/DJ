@@ -4,6 +4,7 @@ import { ctl, keyName, toast } from "./api";
 import type { Deck } from "./deck";
 import type { Mixer } from "./mixer";
 import { settings } from "./settings";
+import { type PlanDeck, planTransition } from "./transition";
 import { readStore, writeStore } from "./store";
 
 /** Minimal track shape these helpers need (the library's TrackMeta fits). */
@@ -263,10 +264,15 @@ export class History {
 
 const smooth = (x: number) => x * x * (3 - 2 * x);
 
+const clock = (sec: number) => `${Math.floor(sec / 60)}:${String(Math.floor(sec % 60)).padStart(2, "0")}`;
+
 export class AutoMix {
   running = false;
   private cancelFlag = false;
-  onProgress: (p: number | null) => void = () => {};
+  private nowFlag = false;
+  private waiting = false;
+  /** Blend progress 0..1, or null when idle; `waitSec` while waiting for the start line. */
+  onProgress: (p: number | null, waitSec?: number) => void = () => {};
 
   constructor(private decks: Deck[], private mixer: Mixer) {}
 
@@ -282,6 +288,11 @@ export class AutoMix {
   }
 
   async start(bars = settings.transitionBars) {
+    // Pressed again while waiting for the phrase line: mix on the next bar instead.
+    if (this.running && this.waiting && !this.nowFlag) {
+      this.nowFlag = true;
+      return toast("Auto-mix: mixing on the next bar.");
+    }
     if (this.running) return this.cancel();
     const from = this.onAirDeck();
     if (from === null) return toast("Auto-mix: start playing a track first.");
@@ -292,30 +303,59 @@ export class AutoMix {
     const bpm = a.snap.bpm > 0 ? a.snap.bpm * a.snap.rate : 0;
     if (!(bpm > 0) || !(b.snap.bpm > 0)) return toast("Auto-mix needs a BPM on both decks.");
 
+    const deckPlan = (d: Deck): PlanDeck => ({
+      pos: d.snap.pos, bpm: d.snap.bpm, firstBeat: d.snap.firstBeat,
+      duration: d.info?.duration ?? 0, phrases: d.info?.phrases ?? [],
+    });
+    let plan = planTransition(deckPlan(a), deckPlan(b), settings.autoMixStart, bars, b.snap.playing);
+
     this.running = true;
     this.cancelFlag = false;
-    const beat = 60 / bpm;
+    this.nowFlag = false;
     const lowB = this.mixer.getEq(to, 0);
     const lowA = this.mixer.getEq(from, 0);
     const syncWas = b.snap.sync;
     let done = false;
     try {
-      // Incoming deck: tempo-locked, bass out, fader up, started on the next bar line.
+      // Incoming deck: tempo-locked, bass out, fader up, started on the planned line.
       if (!syncWas) ctl({ t: "sync", deck: to, on: true });
       this.mixer.midiSet("eq0", to, 0);
       this.mixer.setFaderIfDown(to);
       if (!b.snap.playing) {
-        const beats = (a.snap.pos - a.snap.firstBeat) / (60 / a.snap.bpm);
-        const toBar = (4 - (((beats % 4) + 4) % 4)) * beat;
-        await this.wait(toBar < 0.15 ? toBar + 4 * beat : toBar);
-        if (this.cancelFlag) return;
+        const ahead = (plan.startA - a.snap.pos) / a.snap.rate;
+        if (ahead > 8) {
+          const where = plan.reason === "outro" ? "at the outro" : "on the next phrase";
+          toast(`Auto-mix ${where}, in ${clock(ahead)}. Press AUTO again to mix now.`);
+        }
+        // Follow the real playhead, so tempo changes while waiting don't matter.
+        this.waiting = true;
+        for (;;) {
+          await new Promise(requestAnimationFrame);
+          if (this.cancelFlag) return;
+          if (!a.snap.playing) {
+            toast("Auto-mix stopped: the playing deck was paused.");
+            return;
+          }
+          if (this.nowFlag && plan.reason !== "bar") {
+            plan = { ...planTransition(deckPlan(a), deckPlan(b), "bar", bars, false), seekB: plan.seekB };
+          }
+          const left = plan.startA - a.snap.pos;
+          if (left <= 0) break;
+          this.onProgress(0, left / a.snap.rate);
+        }
+        this.waiting = false;
         // "play" toggles: only press it if the user hasn't started the deck meanwhile.
-        if (!b.snap.playing) ctl({ t: "play", deck: to });
+        if (!b.snap.playing) {
+          if (plan.seekB !== null) ctl({ t: "seek", deck: to, sec: plan.seekB });
+          ctl({ t: "play", deck: to });
+          // Re-sync now both run: snaps the beat phase so the phrase lines meet exactly.
+          ctl({ t: "sync", deck: to, on: true });
+        }
       }
       // Blend: crossfader across, bass swap halfway.
       const x0 = Number(this.mixer.xfader.value);
       const x1 = this.mixer.xfaderFull(to);
-      const dur = bars * 4 * beat;
+      const dur = plan.bars * 4 * (60 / bpm);
       const t0 = performance.now();
       let swapped = false;
       for (;;) {
@@ -343,15 +383,8 @@ export class AutoMix {
         if (!syncWas) ctl({ t: "sync", deck: to, on: false });
       }
       this.running = false;
+      this.waiting = false;
       this.onProgress(null);
     }
-  }
-
-  private wait(sec: number) {
-    return new Promise<void>((r) => {
-      const end = performance.now() + sec * 1000;
-      const step = () => (this.cancelFlag || performance.now() >= end ? r() : requestAnimationFrame(step));
-      step();
-    });
   }
 }

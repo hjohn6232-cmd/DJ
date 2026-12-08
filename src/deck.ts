@@ -400,11 +400,11 @@ export class Deck {
       return this.stemsReady && this.loadGen === gen;
     }
     this.stemsBusy = gen;
-    this.stemStatus.textContent = "splitting…";
+    this.stemStatus.textContent = settings.stemEngine === "neural" ? "AI…" : "splitting…";
     try {
       for (let tries = 0; ; tries++) {
         try {
-          const ok = await prepareStems(this.idx);
+          const ok = await prepareStems(this.idx, settings.stemEngine === "neural");
           if (this.loadGen !== gen) return false;
           this.stemsReady = ok;
           this.stemStatus.textContent = "";
@@ -427,7 +427,10 @@ export class Deck {
 
   /** Progress from the "stems" event, 0..1. */
   stemProgress(p: number) {
-    if (this.stemsBusy === this.loadGen) this.stemStatus.textContent = p >= 1 ? "" : `splitting ${Math.round(p * 100)}%`;
+    if (this.stemsBusy !== this.loadGen) return;
+    const ai = settings.stemEngine === "neural";
+    // AI splits run one at a time: 0 % while another track (or a tracklist) is being done.
+    this.stemStatus.textContent = p >= 1 ? "" : ai && p === 0 ? "AI: waiting…" : `${ai ? "AI" : "splitting"} ${Math.round(p * 100)}%`;
   }
 
   // ---------- modes ----------

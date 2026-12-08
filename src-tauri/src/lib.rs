@@ -1,6 +1,7 @@
 //! OpenDeck desktop app: bridges the UI (WebView) to the Rust audio engine.
 
 mod import;
+mod neural;
 
 use std::{
     path::PathBuf,
@@ -16,6 +17,8 @@ struct AppState {
     engine: Mutex<Option<EngineHandle>>,
     /// Kept so they can be re-sent to a restarted engine and served to the UI.
     decks: Mutex<[Option<Arc<Track>>; 2]>,
+    /// The file each deck's track came from (the neural stem cache is keyed on it).
+    deck_paths: Mutex<[Option<PathBuf>; 2]>,
     pads: Mutex<Vec<Option<Arc<Track>>>>,
     /// Open MIDI input ports (dropping a connection closes the port).
     midi: Mutex<Vec<midir::MidiInputConnection<()>>>,
@@ -102,22 +105,28 @@ async fn load_track(deck: usize, path: PathBuf, state: State<'_, AppState>) -> R
     if deck > 1 {
         return Err("Invalid deck".into());
     }
-    let track = tauri::async_runtime::spawn_blocking(move || engine::decode_file(&path, true))
+    let p2 = path.clone();
+    let track = tauri::async_runtime::spawn_blocking(move || engine::decode_file(&p2, true))
         .await
         .map_err(|e| e.to_string())??;
     let track = Arc::new(track);
     let info = TrackInfo::from(&*track);
     state.decks.lock().unwrap()[deck] = Some(track.clone());
+    state.deck_paths.lock().unwrap()[deck] = Some(path);
     state.send(Command::Load(deck, track));
     Ok(info)
 }
 
 /// Split the track on a deck into vocals / drums / bass / melody in the background.
-/// Emits "stems" events with [deck, progress 0..1]. Returns false if the deck got another track first.
+/// `neural`: use HT-Demucs (cached on disk; minutes the first time) instead of the
+/// fast lite split. Emits "stems" events with [deck, progress 0..1].
+/// Returns false if the deck got another track first.
 #[tauri::command]
-async fn prepare_stems(deck: usize, app: tauri::AppHandle, state: State<'_, AppState>) -> Result<bool, String> {
+async fn prepare_stems(deck: usize, neural: Option<bool>, app: tauri::AppHandle, state: State<'_, AppState>) -> Result<bool, String> {
     use std::sync::atomic::Ordering::SeqCst;
     let track = state.decks.lock().unwrap().get(deck).cloned().flatten().ok_or("No track on this deck")?;
+    let path = state.deck_paths.lock().unwrap().get(deck).cloned().flatten();
+    let neural = neural.unwrap_or(false) && path.is_some() && neural::pack(&app)?.installed();
     if track.stems.get().is_some() {
         return Ok(true);
     }
@@ -128,8 +137,8 @@ async fn prepare_stems(deck: usize, app: tauri::AppHandle, state: State<'_, AppS
     let app2 = app.clone();
     let res = tauri::async_runtime::spawn_blocking(move || {
         let mut last = -1.0f32;
-        let stems = engine::separate_stems(&t2, |p| {
-            if p - last >= 0.02 || p >= 1.0 {
+        let mut progress = |p: f32| {
+            if (p - last).abs() >= 0.02 || p >= 1.0 {
                 last = p;
                 let _ = app2.emit("stems", (deck, p));
             }
@@ -137,18 +146,22 @@ async fn prepare_stems(deck: usize, app: tauri::AppHandle, state: State<'_, AppS
             let st = app2.state::<AppState>();
             let same = st.decks.lock().unwrap()[deck].as_ref().is_some_and(|t| Arc::ptr_eq(t, &t2));
             same
-        });
-        match stems {
+        };
+        let stems = match (neural, &path) {
+            (true, Some(p)) => neural::stems_for(&app2, &t2, p, true, &mut progress)?,
+            _ => engine::separate_stems(&t2, &mut progress),
+        };
+        Ok::<bool, String>(match stems {
             Some(s) => {
                 let _ = t2.stems.set(s);
                 true
             }
             None => false,
-        }
+        })
     })
     .await;
     state.stems_busy[deck].store(false, SeqCst);
-    res.map_err(|e| e.to_string())
+    res.map_err(|e| e.to_string())?
 }
 
 /// Waveform bytes for the track on a deck (4 bytes per bin: peak, low, mid, high).
@@ -204,6 +217,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(state)
+        .manage(neural::NeuralState::default())
         .setup(|app| {
             install_crash_log(app.handle());
             // OpenDeck always fills the screen's work area (screen minus taskbar).
@@ -238,6 +252,13 @@ pub fn run() {
             midi_open,
             midi_send,
             prepare_stems,
+            neural::neural_status,
+            neural::neural_download,
+            neural::neural_cancel_download,
+            neural::neural_remove,
+            neural::neural_cache_limit,
+            neural::neural_queue,
+            neural::neural_queue_cancel,
             import_rekordbox,
             import_serato,
             take_crash_log,

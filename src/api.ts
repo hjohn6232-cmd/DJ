@@ -105,7 +105,25 @@ export const openFolder = (path: string | null = null) => invoke("open_folder", 
 export const midiInputs = () => invoke<string[]>("midi_inputs");
 export const midiOpen = (names: string[]) => invoke<string[]>("midi_open", { names });
 export const takeCrashLog = () => invoke<string | null>("take_crash_log");
-export const prepareStems = (deck: number) => invoke<boolean>("prepare_stems", { deck });
+export const prepareStems = (deck: number, neural = false) => invoke<boolean>("prepare_stems", { deck, neural });
+export interface NeuralStatus {
+  installed: boolean;
+  downloading: boolean;
+  download_bytes: number;
+  cache_bytes: number;
+  cache_tracks: number;
+  queue_left: number;
+  folder: string;
+}
+export const neural = {
+  status: () => invoke<NeuralStatus>("neural_status"),
+  download: () => invoke<void>("neural_download"),
+  cancelDownload: () => invoke<void>("neural_cancel_download"),
+  remove: (cacheToo: boolean) => invoke<void>("neural_remove", { cacheToo }),
+  cacheLimit: (gb: number) => invoke<void>("neural_cache_limit", { gb }),
+  queue: (paths: string[]) => invoke<number>("neural_queue", { paths }),
+  cancelQueue: () => invoke<void>("neural_queue_cancel"),
+};
 export const writeText = (path: string, text: string) => invoke<void>("write_text", { path, text });
 export const poll = () => invoke<Snapshot | null>("poll");
 

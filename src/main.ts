@@ -6,6 +6,7 @@ import { AudioStatus, ctl, openFolder, remember, poll, resendSticky, startAudio,
 import { Deck } from "./deck";
 import { Library } from "./library";
 import { initMidi } from "./midi";
+import { initNeural } from "./neural";
 import { Mixer } from "./mixer";
 import { initSettingsDialog, loadSettings, onSettingChange, setSetting, settings, Settings } from "./settings";
 import { AutoMix, History } from "./smart";
@@ -46,9 +47,12 @@ mixer.autoBtn.addEventListener("click", () => {
   automix.start();
 });
 mixer.onManualXfader = () => automix.cancel();
-automix.onProgress = (p) => {
+automix.onProgress = (p, waitSec) => {
   mixer.autoBtn.classList.toggle("on", p !== null);
-  mixer.autoBtn.textContent = p === null ? "AUTO ⇄" : `${Math.round(p * 100)}%`;
+  mixer.autoBtn.textContent =
+    p === null ? "AUTO ⇄"
+    : waitSec !== undefined ? `−${Math.floor(waitSec / 60)}:${String(Math.floor(waitSec % 60)).padStart(2, "0")}`
+    : `${Math.round(p * 100)}%`;
 };
 library.nowPlaying = () => {
   const d = automix.onAirDeck();
@@ -456,5 +460,6 @@ getCurrentWebview().onDragDropEvent(async (ev) => {
 await bootAudio();
 await Promise.all([pads.restore(), library.init()]);
 loop();
+initNeural();
 initMidi({ decks, mixer, library, pads }).catch((e) => console.error("midi", e));
 recoverSession();

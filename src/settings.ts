@@ -41,9 +41,12 @@ export interface Settings {
   limiter: boolean;
   // Smart
   autoStems: boolean;
+  stemEngine: "lite" | "neural";
+  neuralCacheGB: number;
   autoCues: boolean;
   padQuant: number;
   transitionBars: number;
+  autoMixStart: "outro" | "phrase" | "bar";
   autoMixStop: boolean;
 }
 
@@ -79,9 +82,12 @@ export const DEFAULTS: Settings = {
   eqKill: true,
   limiter: true,
   autoStems: false,
+  stemEngine: "lite",
+  neuralCacheGB: 5,
   autoCues: true,
   padQuant: 0,
   transitionBars: 16,
+  autoMixStart: "outro",
   autoMixStop: true,
 };
 
@@ -193,9 +199,12 @@ const SECTIONS: Section[] = [
     title: "Smart",
     fields: [
       { key: "autoCues", label: "Automatic hot cues", kind: "toggle", hint: "Tracks without hot cues get them on Intro, Drop, Break and Outro, found from the beat grid." },
-      { key: "autoStems", label: "Prepare stems on load", kind: "toggle", hint: "Splits each loaded track into vocals, drums, bass and melody in the background (10–25 s, about 3× the track's memory). Off: stems are prepared the first time you press a stem button." },
+      { key: "autoStems", label: "Prepare stems on load", kind: "toggle", hint: "Splits each loaded track into vocals, drums, bass and melody in the background (10–25 s, about 3× the track's memory). Off: stems are prepared the first time you press a stem button. With AI stems this runs for minutes on every load, unless the track was prepared before." },
+      { key: "stemEngine", label: "Stem quality", kind: "select", hint: "AI uses the HT-Demucs neural model: much cleaner vocals and drums, but it takes minutes per track (about real time on a fast laptop, slower on an i3) and ~1.1 GB of RAM while it runs. Results are saved, so each track is only split once: prepare a tracklist before your set (right-click it). Needs the download below; until then Lite is used.", options: [["lite", "Lite (seconds)"], ["neural", "AI (minutes, best)"]] },
+      { key: "neuralCacheGB", label: "AI stem storage", kind: "select", hint: "Disk space for saved AI stems (about 150 MB per 5-minute track). The least recently used are deleted first.", options: [["2", "2 GB"], ["5", "5 GB"], ["10", "10 GB"], ["20", "20 GB"], ["50", "50 GB"]] },
       { key: "padQuant", label: "Soundboard timing", kind: "select", hint: "Pads wait for the next beat or bar of the playing deck.", options: [["0", "Instant"], ["1", "Next beat"], ["2", "Next bar"]] },
-      { key: "transitionBars", label: "Auto-mix length", kind: "select", options: [["8", "8 bars"], ["16", "16 bars"], ["32", "32 bars"]] },
+      { key: "autoMixStart", label: "Auto-mix starts", kind: "select", hint: "Outro / phrase: the new track starts on one of its own phrase lines (usually the intro) exactly on a phrase line of the playing track, and the blend is sized so its drop lands as the blend ends. Press AUTO again while waiting to mix on the next bar.", options: [["outro", "At the outro (else next phrase)"], ["phrase", "On the next 8-bar phrase"], ["bar", "On the next bar"]] },
+      { key: "transitionBars", label: "Auto-mix length", kind: "select", hint: "Used when the new track has no clear intro-to-drop length (8–32 bars).", options: [["8", "8 bars"], ["16", "16 bars"], ["32", "32 bars"]] },
       { key: "autoMixStop", label: "Auto-mix pauses the old track", kind: "toggle" },
     ],
   },

@@ -130,6 +130,22 @@ Honest limits:
 - Phrase detection is energy-based. Tracks without clear drops get fewer cues.
 - Auto-mix and the stems UI are tested by type-check and engine tests only. Try them by hand.
 
-## 7. Phase 4: ideas queued (not scheduled)
-- **Neural stems** (optional upgrade): an ONNX Demucs-class model for cleaner separation, cached to disk.
-- Phrase-aware auto-mix: start the blend so the incoming intro meets the outgoing outro.
+### 2026-12-08: Phase 4: AI stems + phrase-aware auto-mix
+Done:
+- **AI stems** (Settings → Smart → Stem quality: Lite / AI). HT-Demucs (Meta, MIT) as the StemSplitio ONNX export with fp16 weights, run by Microsoft ONNX Runtime 1.23.2 on the CPU.
+  - **Optional download**, 244 MB once, from Settings: the model (166 MB, Hugging Face) and the official ONNX Runtime zip (78 MB, GitHub). Only `onnxruntime.dll` and its licence are kept. Every file is checked against a pinned SHA-256, and a stopped download resumes. Uses Windows' own `curl.exe` / `tar.exe`, so no new libraries.
+  - **Not linked into the app**: ONNX Runtime is loaded the first time AI stems run. The app starts and Lite stems work on any PC; the release exe has no ONNX, DirectML or C++ runtime imports. If the Visual C++ Redistributable is missing, AI stems say so, with Microsoft's link.
+  - **Speed**: 0.9× real time on the dev laptop (6 of 12 threads; half the cores, so audio stays smooth), so about 4½ min for a 5-minute track. Expect 2–4× slower on an i3. Model load takes about 10 s, and about 1.1 GB of RAM while it runs. It runs one track at a time.
+  - **Saved to disk** (`%APPDATA%com.opendeck.appstem-cache`, about 150 MB per 5-minute track, limit 2–50 GB, least recently used deleted first). The second load of a track is instant. Right-click a tracklist or track → *Prepare AI stems* to do a whole set in the background (strip bottom-right, with Stop). A deck that needs stems now goes ahead of that queue.
+  - Melody is still "original − the other three", so with every stem up the track is bit-exact.
+- **Phrase-aware auto-mix** (Settings → Smart → Auto-mix starts: outro / next phrase / next bar). The blend starts on the outgoing track's Outro if one is ahead, otherwise on its next 8-bar line. The incoming track starts from one of its own phrase lines, usually the intro, and is re-synced the moment it starts, so the phrase lines meet exactly. If the incoming intro is 8–32 bars long, the blend lasts exactly that long, so its drop lands as the old track leaves. The blend always ends before the old track does. AUTO counts down while waiting; press it again to mix on the next bar. Checks: `npm test`.
+
+Honest limits:
+- AI stems were tested against the real model in Rust tests (a synthetic mix with bass and kick, and the download, unpack and checksum path), not yet on real songs inside the app. Listen to a few tracks.
+- Changing the stem quality mid-track takes effect on the next load (a deck's stems are fixed once prepared).
+- The playlist queue decodes each file again (a few seconds each), and an interrupted track starts over.
+- Auto-mix is checked by the planner tests and the type-check only. Try it by hand, especially on tracks with long or unclear outros.
+
+## 7. Ideas queued (not scheduled)
+- GPU (DirectML) for AI stems: much faster on laptops with a decent iGPU, but DirectML.dll's licence needs checking for a GPL app.
+- Auto-DJ: chain phrase-aware auto-mixes through a tracklist automatically.

@@ -1,0 +1,11 @@
+[package]
+name = "opendeck-neural"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "OpenDeck neural stem separation (HT-Demucs via ONNX Runtime)"
+
+[dependencies]
+opendeck-engine = { path = "../engine" }
+sha2 = "0.10"
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-17"] }

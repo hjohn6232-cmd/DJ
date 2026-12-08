@@ -1,5 +1,5 @@
 [workspace]
-members = ["src-tauri", "crates/engine"]
+members = ["src-tauri", "crates/engine", "crates/neural"]
 resolver = "3"
 
 # The audio engine and decoders must be fast even in debug builds,
