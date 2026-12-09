@@ -1,6 +1,6 @@
 [package]
 name = "opendeck"
-version = "0.1.0"
+version = "0.2.0"
 description = "OpenDeck - free open-source DJ software"
 authors = ["OpenDeck contributors"]
 license = "GPL-3.0-or-later"
